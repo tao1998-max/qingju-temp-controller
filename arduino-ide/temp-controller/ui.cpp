@@ -1629,6 +1629,11 @@ void uiTick(){
   // PV display smoothing (exponential, ~1s time constant at 4Hz refresh)
   if(S.sensorFault) pvShown=NAN; // v21: no stale temperature during fault
   else if(!isnan(S.pv)) pvShown=isnan(pvShown)?S.pv:pvShown+(S.pv-pvShown)*0.25f;
+  // v34: home-page widgets are only updated while page 0 is visible.
+  // On other pages the old unconditional updates invalidated hidden
+  // widgets (bar animations / changing labels) and forced ~45 fps small
+  // frames (4-6 ms lv + 15 ms full push) for nothing.
+  if(curPage==0){
   if(isnan(pvShown)) lv_label_set_text(lblPv,"--.-");
   else { snprintf(buf,sizeof buf,"%.1f",pvShown); setTextIfChanged(lblPv,buf); }
   setTextColorIfChanged(lblPv,S.sensorFault?RED:TXT);
@@ -1664,6 +1669,7 @@ void uiTick(){
   // relay/SSR is actually energised (follows the 5 s PWM pulses), grey otherwise
   { static int8_t dotOn=-1; int8_t d=S.outOn?1:0;
     if(heatDot && d!=dotOn){ dotOn=d; lv_obj_set_style_bg_color(heatDot,d?ORANGE:LINE,0); } }
+  }
   // alarm: centred modal pops on a new fault; after 确认 the dialog
   // closes but the home hint bar stays until the fault clears. A
   // different fault re-pops the modal. First 5 s after boot only the

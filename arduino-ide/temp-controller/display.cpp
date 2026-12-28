@@ -1,5 +1,6 @@
 #include "display.h"
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 #include "audio.h" // audioClickActive(): v34 click/DMA mutual exclusion
 #include <Wire.h>
 #include "board.h"
@@ -171,15 +172,19 @@ void displayInit(){
   // The PC sim had LV_TICK_CUSTOM, which masked this on-device.
   lv_tick_set_cb([]() -> uint32_t { return millis(); });
   // Partial rendering: LVGL redraws only dirty areas into a small
-  // internal-RAM band buffer (fast, no PSRAM latency); flushCb rotates
-  // just the dirty rect into the canvas, displayTick() pushes the full
-  // sprite once per change. Full-frame LVGL render of every card/shadow
-  // each frame was the main source of touch lag.
-  static uint16_t drawBuf[W * 48];
+  // band buffer; flushCb rotates just the dirty rect into the canvas,
+  // displayTick() pushes the full sprite once per change.
+  // v34: band buffer (46 KB) moved from internal RAM to PSRAM to free
+  // internal SRAM for WiFi/HTTP; falls back to internal RAM if the PSRAM
+  // allocation fails.
+  const size_t bandBytes = (size_t)W * 48 * sizeof(uint16_t);
+  uint16_t *drawBuf = (uint16_t*)heap_caps_malloc(bandBytes, MALLOC_CAP_SPIRAM);
+  if(!drawBuf) drawBuf = (uint16_t*)heap_caps_malloc(bandBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if(!drawBuf){ Serial.println("FATAL: LVGL band buffer alloc failed"); delay(1000); ESP.restart(); }
   frame = drawBuf;
   disp = lv_display_create(W, H);
   lv_display_set_flush_cb(disp, flushCb);
-  lv_display_set_buffers(disp, frame, nullptr, sizeof(drawBuf), LV_DISPLAY_RENDER_MODE_PARTIAL);
+  lv_display_set_buffers(disp, frame, nullptr, (uint32_t)bandBytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev, touchCb);
