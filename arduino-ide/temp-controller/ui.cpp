@@ -56,17 +56,25 @@ static const lv_color_t SCRIM=LV_COLOR_MAKE(0x1E,0x29,0x3B); // 弹窗遮罩 (40
 static constexpr int PAGE_PAD=14, PAGE_GAP=6, HDR_H=26;
 static constexpr int CARD_PAD=14, DIALOG_PAD=16, ROW_PAD=16;
 static constexpr int R_CARD=20, R_BTN=14; // capsule radius = height/2
+// v34 motion tokens (one time scale for every animation, cf. lvgl_fx):
+//   T_FAST   120 ms  exits, tap feedback
+//   T_NORMAL 200 ms  highlight changes, dialog enter, bars
+//   T_SLOW   320 ms  nav indicator slide
+static constexpr uint32_t T_FAST=120, T_NORMAL=200, T_SLOW=320;
 
 static lv_obj_t *pages[5],*navBtns[5];
+static lv_obj_t* navInd=nullptr; // v34 sliding active-tab indicator
 static lv_obj_t *lblPv,*lblSp,*lblDelta,*barProg,*lblOut,*barOut,*lblHeat,*lblStatus,*faultBanner,*lblFault;
 static lv_obj_t *chart; static lv_chart_series_t *serPv,*serSp;
 static lv_obj_t *lblYAxis[5]={nullptr};
 static lv_obj_t *paramSc=nullptr,*commSc=nullptr;
 static lv_obj_t *lblAlarmDetail;
 static lv_obj_t *alarmModal=nullptr,*lblAlarmModalTitle=nullptr,*lblAlarmModalBody=nullptr;
+static lv_obj_t* alarmBox=nullptr; // v34: dialog box for in/out animation
 static char curFaultMsg[96]="", ackedFaultMsg[96]="";
 static bool alarmModalShown=false;
 static lv_obj_t *engConfirm=nullptr,*lblCommTitle=nullptr;
+static lv_obj_t* engBox=nullptr; // v34: dialog box for in/out animation
 static lv_obj_t *engChildren[64]; static int nEngChildren=0; // v26 flattened eng rows (snap points)
 static bool engMode=false; static uint32_t engEnterTick=0;
 static void applyListScrollMode(lv_obj_t*sc); // v28: defined below
@@ -154,6 +162,37 @@ static lv_obj_t* label(lv_obj_t*parent,const char*t,const lv_font_t*f,lv_color_t
   lv_obj_set_style_text_color(l,col,0);
   return l;
 }
+
+// v34 compact-container in/out animation: slide a dialog box 18 px up into
+// place on open / down on close (ease-out / ease-in). Only the box region is
+// invalidated per frame (cheap; no full-page redraw). Used by the alarm modal,
+// engineering-mode confirm and the option picker dialog.
+static void animSlideY(void*var,int32_t v){ lv_obj_set_style_translate_y((lv_obj_t*)var,v,0); }
+static void animSetX(void*var,int32_t v){ lv_obj_set_x((lv_obj_t*)var,v); } // nav indicator slide
+static void animIn(lv_obj_t*box){
+  lv_anim_del(box,animSlideY);
+  lv_obj_set_style_translate_y(box,18,0);
+  lv_anim_t a; lv_anim_init(&a);
+  lv_anim_set_var(&a,box); lv_anim_set_exec_cb(&a,animSlideY);
+  lv_anim_set_values(&a,18,0); lv_anim_set_duration(&a,T_NORMAL);
+  lv_anim_set_path_cb(&a,lv_anim_path_overshoot); // v34 subtle pop-in bounce
+  lv_anim_start(&a);
+}
+static void animOutHide(lv_obj_t*box){ // on completion hides box's full-screen parent
+  lv_anim_del(box,animSlideY);
+  lv_anim_t a; lv_anim_init(&a);
+  lv_anim_set_var(&a,box); lv_anim_set_exec_cb(&a,animSlideY);
+  lv_anim_set_values(&a,0,18); lv_anim_set_duration(&a,T_FAST);
+  lv_anim_set_path_cb(&a,lv_anim_path_ease_in);
+  lv_anim_set_completed_cb(&a,[](lv_anim_t*an){
+    lv_obj_t*box=(lv_obj_t*)an->var;
+    lv_obj_set_style_translate_y(box,0,0);
+    lv_obj_t*par=lv_obj_get_parent(box);
+    if(par) lv_obj_add_flag(par,LV_OBJ_FLAG_HIDDEN);
+    lv_obj_invalidate(lv_screen_active());
+  });
+  lv_anim_start(&a);
+}
 // v14: fault warning pill resident in every page title bar (right side),
 // so an offline module is visible on any page even after the alarm
 // modal is acknowledged; hidden automatically when the fault clears.
@@ -203,8 +242,28 @@ static void showPage(int i){
     // thing on this panel. Instant switch feels faster and is faster.
     if(k==i) lv_obj_clear_flag(pages[k],LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(pages[k],LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_bg_color(navBtns[k],k==i?PRIMARY:ROW_PRESSED,0);
-    lv_obj_set_style_text_color(lv_obj_get_child(navBtns[k],0),k==i?WHITE:DIM,0);
+    // v34: touch only the two buttons whose color changes; their bg/text color
+    // has a T_NORMAL ease transition (set in uiInit) so the highlight glides.
+    lv_color_t bgW=k==i?PRIMARY:ROW_PRESSED;
+    if(!lv_color_eq(lv_obj_get_style_bg_color(navBtns[k],LV_PART_MAIN),bgW)) lv_obj_set_style_bg_color(navBtns[k],bgW,0);
+    lv_obj_t*nl=lv_obj_get_child(navBtns[k],0);
+    lv_color_t txW=k==i?WHITE:DIM;
+    if(!lv_color_eq(lv_obj_get_style_text_color(nl,LV_PART_MAIN),txW)) lv_obj_set_style_text_color(nl,txW,0);
+  }
+  // v34 nav indicator: white pill slides to the selected tab (nav area only,
+  // geometry: inner width 480-2*14=452, 5 grow buttons, pad_column 8 -> button
+  // width 84, centres at content x = 42+92*k; pill 24x4 at y=31 inside the button)
+  if(navInd){
+    int tx=30+92*i;
+    lv_anim_del(navInd,animSetX);
+    if(lv_obj_get_x(navInd)!=tx){
+      lv_anim_t a; lv_anim_init(&a);
+      lv_anim_set_var(&a,navInd); lv_anim_set_exec_cb(&a,animSetX);
+      lv_anim_set_values(&a,lv_obj_get_x(navInd),tx);
+      lv_anim_set_duration(&a,T_SLOW);
+      lv_anim_set_path_cb(&a,lv_anim_path_ease_out);
+      lv_anim_start(&a);
+    }
   }
   // v28: entering params/comm re-applies the scroll mode (params in
   // end-user mode is STATIC -- forced to top, not scrollable) and
@@ -489,68 +548,71 @@ static lv_obj_t* scrollList(lv_obj_t*pg){
   return sc;
 }
 
-// v34: option picker for multi-option (map) parameters -- tapping a row
-// opens this full-screen list; tap an option to select (current one is
-// highlighted with a "当前" mark), or 取消 to keep the old value.
+// v34: option picker for multi-option (map) parameters -- tapping a row opens
+// a compact centred dialog (small container with slide in/out animation):
+// options in a 2-column grid, current one highlighted blue; tap to select,
+// 取消 keeps the old value.
 struct ChoiceCtx{ Stepper*sp; int32_t val; };
-static lv_obj_t* choiceOverlay=nullptr;
+static lv_obj_t* choiceOverlay=nullptr; static lv_obj_t* choiceBox=nullptr;
 static void closeChoice(){
   if(!choiceOverlay) return;
-  lv_obj_t*ov=choiceOverlay; choiceOverlay=nullptr;
-  lv_obj_delete_async(ov); // v29: no synchronous delete inside an event
-  lv_obj_invalidate(lv_screen_active());
+  lv_obj_t*ov=choiceOverlay; lv_obj_t*box=choiceBox;
+  choiceOverlay=nullptr; choiceBox=nullptr;
+  if(!box){ lv_obj_delete_async(ov); lv_obj_invalidate(lv_screen_active()); return; }
+  lv_anim_del(box,animSlideY);
+  lv_anim_t a; lv_anim_init(&a);
+  lv_anim_set_var(&a,box); lv_anim_set_exec_cb(&a,animSlideY);
+  lv_anim_set_values(&a,0,18); lv_anim_set_duration(&a,T_FAST);
+  lv_anim_set_path_cb(&a,lv_anim_path_ease_in);
+  lv_anim_set_user_data(&a,ov);
+  lv_anim_set_completed_cb(&a,[](lv_anim_t*an){
+    lv_obj_t*ov=(lv_obj_t*)lv_anim_get_user_data(an);
+    if(ov) lv_obj_delete_async(ov); // v29: async delete
+    lv_obj_invalidate(lv_screen_active());
+  });
+  lv_anim_start(&a);
 }
 static void openChoice(Stepper*sp,const char*title){
   closeEditor();
   closeChoice();
+  int n=(int)(sp->hi-sp->lo)+1;
+  int rows=(n+1)/2;
+  int gridH=rows*44+(rows-1)*8;
+  int boxH=DIALOG_PAD*2+30+8+gridH+8+40;
   choiceOverlay=lv_obj_create(lv_layer_top());
   lv_obj_set_size(choiceOverlay,lv_pct(100),lv_pct(100));
-  lv_obj_set_style_bg_color(choiceOverlay,BG,0);
+  lv_obj_set_style_bg_color(choiceOverlay,SCRIM,0);
+  lv_obj_set_style_bg_opa(choiceOverlay,LV_OPA_40,0);
   lv_obj_set_style_border_width(choiceOverlay,0,0);
+  lv_obj_set_style_pad_all(choiceOverlay,0,0);
   lv_obj_clear_flag(choiceOverlay,LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(choiceOverlay,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-  colFlex(choiceOverlay,PAGE_PAD,PAGE_GAP);
-  // header: sunken box, same look as the numeric editor's top box
-  lv_obj_t*box=lv_obj_create(choiceOverlay);
-  lv_obj_set_width(box,lv_pct(100)); lv_obj_set_height(box,48);
-  lv_obj_set_style_bg_color(box,SUNKEN,0);
-  lv_obj_set_style_radius(box,R_CARD,0);
-  lv_obj_set_style_border_color(box,WHITE,0);
-  lv_obj_set_style_border_width(box,1,0);
-  lv_obj_set_style_shadow_color(box,SHADOW,0);
-  lv_obj_set_style_shadow_width(box,10,0);
-  lv_obj_set_style_shadow_ofs_x(box,-4,0); lv_obj_set_style_shadow_ofs_y(box,-4,0);
-  lv_obj_set_style_pad_left(box,ROW_PAD,0); lv_obj_set_style_pad_right(box,ROW_PAD,0);
-  lv_obj_set_style_pad_top(box,0,0); lv_obj_set_style_pad_bottom(box,0,0);
-  lv_obj_set_flex_flow(box,LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(box,LV_FLEX_ALIGN_SPACE_BETWEEN,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+  choiceBox=lv_obj_create(choiceOverlay);
+  lv_obj_t*box=choiceBox;
+  cardVisual(box);
+  lv_obj_set_size(box,320,boxH);
+  lv_obj_center(box);
+  colFlex(box,DIALOG_PAD,8);
+  lv_obj_add_flag(box,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
   lv_obj_clear_flag(box,LV_OBJ_FLAG_SCROLLABLE);
-  label(box,title,&font_cn_20,TXT);
-  int n=(int)(sp->hi-sp->lo)+1;
+  lv_obj_t*tl=label(box,title,&font_cn_20,TXT);
+  lv_obj_set_width(tl,lv_pct(100)); lv_obj_set_height(tl,30);
+  lv_obj_t*grid=lv_obj_create(box);
+  lv_obj_set_width(grid,lv_pct(100)); lv_obj_set_height(grid,gridH);
+  static const int32_t gcols[]={LV_GRID_FR(1),LV_GRID_FR(1),LV_GRID_TEMPLATE_LAST};
+  static const int32_t grows[]={44,44,44,LV_GRID_TEMPLATE_LAST};
+  lv_obj_set_grid_dsc_array(grid,gcols,grows);
+  lv_obj_set_style_pad_row(grid,8,0); lv_obj_set_style_pad_column(grid,8,0);
+  lv_obj_set_style_bg_opa(grid,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(grid,0,0);
+  lv_obj_set_style_pad_all(grid,0,0); lv_obj_clear_flag(grid,LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(grid,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
   int ci=constrain((int)lroundf(stepperVal(sp)),(int)sp->lo,(int)sp->hi)-(int)sp->lo;
-  // option list in the shared card container
-  lv_obj_t*sc=scrollList(choiceOverlay);
   for(int i=0;i<n;i++){
     bool sel=(i==ci);
-    lv_obj_t*b=lv_btn_create(sc);
-    lv_obj_set_width(b,lv_pct(100)); lv_obj_set_height(b,44);
-    lv_obj_set_style_bg_opa(b,sel?LV_OPA_COVER:LV_OPA_TRANSP,0);
-    lv_obj_set_style_bg_color(b,sel?SUNKEN:ROW_PRESSED,0);
-    lv_obj_set_style_bg_color(b,ROW_PRESSED,LV_STATE_PRESSED);
-    lv_obj_set_style_border_width(b,0,0);
-    lv_obj_set_style_shadow_width(b,0,0);
-    lv_obj_set_style_radius(b,10,0);
-    lv_obj_set_style_pad_left(b,ROW_PAD,0); lv_obj_set_style_pad_right(b,ROW_PAD,0);
-    lv_obj_set_style_pad_top(b,0,0); lv_obj_set_style_pad_bottom(b,0,0);
-    lv_obj_set_style_transform_width(b,0,LV_STATE_PRESSED); // v18: no theme grow
-    lv_obj_set_style_transform_height(b,0,LV_STATE_PRESSED);
-    lv_obj_set_style_translate_x(b,0,LV_STATE_PRESSED);
-    lv_obj_set_style_translate_y(b,0,LV_STATE_PRESSED);
-    lv_obj_clear_flag(b,LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_on_focus(b,false);
-    lv_obj_t*t=label(b,sp->map[i],&font_cn_16,sel?PRIMARY:TXT);
-    lv_obj_align(t,LV_ALIGN_LEFT_MID,0,0);
-    if(sel){ lv_obj_t*m=label(b,"当前",&font_cn_14,PRIMARY); lv_obj_align(m,LV_ALIGN_RIGHT_MID,0,0); }
+    lv_obj_t*b=lv_btn_create(grid);
+    lv_obj_set_grid_cell(b,LV_GRID_ALIGN_STRETCH,i%2,1,LV_GRID_ALIGN_STRETCH,i/2,1);
+    raisedBtn(b,sel?PRIMARY:CARD,sel?PRIMARY_DARK:PRESSED,sel?PRIMARY_DARK:LINE);
+    lv_obj_t*t=label(b,sp->map[i],&font_cn_16,sel?WHITE:TXT);
+    lv_obj_center(t);
     ChoiceCtx*c=new ChoiceCtx{sp,(int32_t)(sp->lo+i)};
     lv_obj_add_event_cb(b,[](lv_event_t*e){
       ChoiceCtx*c=(ChoiceCtx*)lv_event_get_user_data(e);
@@ -563,11 +625,12 @@ static void openChoice(Stepper*sp,const char*title){
     lv_obj_add_event_cb(b,[](lv_event_t*e){ delete (ChoiceCtx*)lv_event_get_user_data(e); },
                         LV_EVENT_DELETE,c);
   }
-  lv_obj_t*cancel=lv_btn_create(choiceOverlay);
-  lv_obj_set_width(cancel,lv_pct(100)); lv_obj_set_height(cancel,44);
+  lv_obj_t*cancel=lv_btn_create(box);
+  lv_obj_set_width(cancel,lv_pct(100)); lv_obj_set_height(cancel,40);
   raisedBtn(cancel,CARD,PRESSED,LINE);
   lv_obj_t*ct=label(cancel,"取消",&font_cn_16,DIM); lv_obj_center(ct);
   lv_obj_add_event_cb(cancel,[](lv_event_t*){ audioClick(); closeChoice(); },LV_EVENT_CLICKED,nullptr);
+  animIn(box);
 }
 
 // v27: short-list snap trap (params page, end-user mode). Visible
@@ -735,7 +798,7 @@ static void buildHome(lv_obj_t*pg){
   // digits keep constant width and the trailing unit never moves.
   lv_obj_set_width(lblPv,150); lv_obj_set_style_text_align(lblPv,LV_TEXT_ALIGN_RIGHT,0);
   label(pvRow," °C",&font_cn_20,PRIMARY);
-  barProg=lv_bar_create(left);
+  barProg=lv_bar_create(left); lv_obj_set_style_anim_duration(barProg,T_NORMAL,0); // v34 smooth glide
   lv_obj_set_width(barProg,lv_pct(100)); lv_obj_set_height(barProg,8);
   lv_obj_set_style_radius(barProg,4,LV_PART_MAIN); lv_obj_set_style_radius(barProg,4,LV_PART_INDICATOR);
   lv_bar_set_range(barProg,0,100);
@@ -825,7 +888,7 @@ static void buildHome(lv_obj_t*pg){
   lblOut=label(outRow,"--",&font_num_28,PRIMARY);
   lv_obj_set_width(lblOut,62); lv_obj_set_style_text_align(lblOut,LV_TEXT_ALIGN_RIGHT,0); // fixed box, unit stays put (100=3x19px + margin)
   label(outRow," %",&font_cn_16,PRIMARY);
-  barOut=lv_bar_create(outCard);
+  barOut=lv_bar_create(outCard); lv_obj_set_style_anim_duration(barOut,T_NORMAL,0); // v34 smooth glide
   lv_obj_set_width(barOut,lv_pct(100)); lv_obj_set_height(barOut,8);
   lv_obj_set_style_radius(barOut,4,LV_PART_MAIN); lv_obj_set_style_radius(barOut,4,LV_PART_INDICATOR);
   lv_bar_set_range(barOut,0,100);
@@ -1055,7 +1118,7 @@ static void buildEngConfirm(){
   lv_obj_set_style_border_width(engConfirm,0,0);
   lv_obj_set_style_pad_all(engConfirm,0,0);
   lv_obj_clear_flag(engConfirm,LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_t*box=card(engConfirm);
+  lv_obj_t*box=card(engConfirm); engBox=box;
   lv_obj_set_size(box,300,190); lv_obj_center(box); colFlex(box,DIALOG_PAD,8);
   lv_obj_set_style_radius(box,R_CARD,0);
   lv_obj_add_flag(box,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
@@ -1074,14 +1137,14 @@ static void buildEngConfirm(){
   lv_obj_set_flex_grow(cancel,1); lv_obj_set_height(cancel,44);
   raisedBtn(cancel,CARD,PRESSED,LINE);
   lv_obj_t*ct=label(cancel,"取消",&font_cn_16,DIM); lv_obj_center(ct);
-  lv_obj_add_event_cb(cancel,[](lv_event_t*){ lv_obj_add_flag(engConfirm,LV_OBJ_FLAG_HIDDEN); lv_obj_invalidate(lv_screen_active()); },
+  lv_obj_add_event_cb(cancel,[](lv_event_t*){ animOutHide(engBox); },
                       LV_EVENT_CLICKED,nullptr);
   lv_obj_t*ok=lv_btn_create(row);
   lv_obj_set_flex_grow(ok,1); lv_obj_set_height(ok,44);
   raisedBtn(ok,PRIMARY,PRIMARY_DARK,PRIMARY_DARK);
   lv_obj_t*ot=label(ok,"进入",&font_cn_16,WHITE); lv_obj_center(ot);
   lv_obj_add_event_cb(ok,[](lv_event_t*){
-    lv_obj_add_flag(engConfirm,LV_OBJ_FLAG_HIDDEN); lv_obj_invalidate(lv_screen_active()); setEngMode(true);
+    animOutHide(engBox); setEngMode(true);
   },LV_EVENT_CLICKED,nullptr);
   lv_obj_add_flag(engConfirm,LV_OBJ_FLAG_HIDDEN);
 }
@@ -1090,6 +1153,7 @@ static void askEngMode(){
   if(!engConfirm) buildEngConfirm();
   lv_obj_clear_flag(engConfirm,LV_OBJ_FLAG_HIDDEN);
   lv_obj_move_foreground(engConfirm);
+  animIn(engBox); // v34: dialog slides up into place
 }
 static void addInfoRow(lv_obj_t*parent,const char*name,const char*val){
   // read-only row (version info): same list look, no editor, no arrow
@@ -1268,11 +1332,30 @@ void uiInit(){
     lv_obj_set_style_shadow_ofs_x(navBtns[i],1,0);
     lv_obj_set_style_shadow_ofs_y(navBtns[i],1,0);
     lv_obj_t*t=label(navBtns[i],names[i],&font_cn_16,DIM); lv_obj_center(t);
+    // v34 smooth highlight: T_NORMAL ease transition on the nav bg/text color
+    static const lv_style_prop_t navBgProps[]={LV_STYLE_BG_COLOR,LV_STYLE_PROP_INV};
+    static const lv_style_prop_t navTxProps[]={LV_STYLE_TEXT_COLOR,LV_STYLE_PROP_INV};
+    static lv_style_transition_dsc_t navBgTrans,navTxTrans; static bool navTransInit=false;
+    if(!navTransInit){ navTransInit=true;
+      lv_style_transition_dsc_init(&navBgTrans,navBgProps,lv_anim_path_ease_in_out,T_NORMAL,0,NULL);
+      lv_style_transition_dsc_init(&navTxTrans,navTxProps,lv_anim_path_ease_in_out,T_NORMAL,0,NULL); }
+    lv_obj_set_style_transition(navBtns[i],&navBgTrans,0);
+    lv_obj_set_style_transition(t,&navTxTrans,0);
     lv_obj_add_event_cb(navBtns[i],[](lv_event_t*e){
       audioClick();
       showPage((int)(intptr_t)lv_event_get_user_data(e));
     },LV_EVENT_CLICKED,(void*)(intptr_t)i);
   }
+  // v34 active-tab indicator: small white pill inside the selected nav button
+  navInd=lv_obj_create(nav);
+  lv_obj_set_size(navInd,24,4);
+  lv_obj_set_style_bg_color(navInd,WHITE,0); lv_obj_set_style_bg_opa(navInd,LV_OPA_COVER,0);
+  lv_obj_set_style_radius(navInd,2,0); lv_obj_set_style_border_width(navInd,0,0);
+  lv_obj_set_style_pad_all(navInd,0,0); lv_obj_set_style_shadow_width(navInd,0,0);
+  lv_obj_clear_flag(navInd,LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_clear_flag(navInd,LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(navInd,LV_OBJ_FLAG_FLOATING); // absolute pos, out of the flex layout
+  lv_obj_set_pos(navInd,30,31);
   // ---- centred alarm modal (v13): compact 300x190 neumorphic dialog ----
   alarmModal=lv_obj_create(lv_layer_top());
   lv_obj_set_size(alarmModal,lv_pct(100),lv_pct(100));
@@ -1281,7 +1364,7 @@ void uiInit(){
   lv_obj_set_style_border_width(alarmModal,0,0);
   lv_obj_set_style_pad_all(alarmModal,0,0);
   lv_obj_clear_flag(alarmModal,LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_t*abox=card(alarmModal);
+  lv_obj_t*abox=card(alarmModal); alarmBox=abox;
   lv_obj_set_size(abox,300,190); lv_obj_center(abox); colFlex(abox,DIALOG_PAD,8);
   lv_obj_set_flex_align(abox,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
   lv_obj_set_style_radius(abox,R_CARD,0);
@@ -1331,8 +1414,7 @@ void uiInit(){
     // visible while the fault persists (see uiTick)
     strncpy(ackedFaultMsg,curFaultMsg,sizeof(ackedFaultMsg)-1);
     alarmModalShown=false;
-    lv_obj_add_flag(alarmModal,LV_OBJ_FLAG_HIDDEN);
-    lv_obj_invalidate(lv_screen_active()); // v29: overlay close redraws whole page
+    animOutHide(alarmBox); // v34: slide the dialog out, then hide the overlay
     // title-bar warning pill stays until the fault clears
   },LV_EVENT_CLICKED,nullptr);
   lv_obj_add_flag(alarmModal,LV_OBJ_FLAG_HIDDEN);
@@ -1398,7 +1480,7 @@ void uiTick(){
   float span=P.alarmHi-P.alarmLo;
   float prog = (span>0&&!isnan(pvShown))? constrain((pvShown-P.alarmLo)/span*100,0,100):0;
   { static int32_t lastProg=-1; if((int32_t)prog!=lastProg){ lastProg=(int32_t)prog;
-    lv_bar_set_value(barProg,lastProg,LV_ANIM_OFF); } }
+    lv_bar_set_value(barProg,lastProg,LV_ANIM_ON); } }
   if(S.sensorFault) snprintf(buf,sizeof buf,"传感器故障 · 检查采集模块");
   else if(fabsf(S.pv-P.setpoint)<1) snprintf(buf,sizeof buf,"已稳定在设定温度附近");
   else snprintf(buf,sizeof buf,"%s · 还差 %.1f°C",
@@ -1406,7 +1488,7 @@ void uiTick(){
   setTextIfChanged(lblDelta,buf);
   snprintf(buf,sizeof buf,"%.0f",S.output); setTextIfChanged(lblOut,buf);
   { static int32_t lastOut=-1; int32_t ov=(int32_t)lroundf(constrain(S.output,0,100));
-    if(ov!=lastOut){ lastOut=ov; lv_bar_set_value(barOut,ov,LV_ANIM_OFF); } }
+    if(ov!=lastOut){ lastOut=ov; lv_bar_set_value(barOut,ov,LV_ANIM_ON); } }
   setTextIfChanged(lblHeat,(S.alarmAny||S.faultCode)?"报警":(S.outOn?"加热中":(P.runEnable?"运行中":"已停止")));
   setTextColorIfChanged(lblHeat,(S.alarmAny||S.faultCode)?RED:(S.outOn?ORANGE:DIM));
   // alarm: centred modal pops on a new fault; after 确认 the dialog
@@ -1443,6 +1525,7 @@ void uiTick(){
       setTextIfChanged(lblAlarmModalBody,msg);
       lv_obj_clear_flag(alarmModal,LV_OBJ_FLAG_HIDDEN);
       lv_obj_move_foreground(alarmModal);
+      animIn(alarmBox); // v34: dialog slides up into place
       alarmModalShown=true;
     }
     // v14: title-bar pill is the persistent warning; bottom banner retired
