@@ -45,7 +45,7 @@ void paramsValidate(){
   P.filterK=fclamp(P.filterK,0.05f,1.0f,1.0f);
   P.sleepMin=constrain(P.sleepMin,0,120);
   if(P.volume>100) P.volume=60; // also catches garbage from pre-v18 NVS padding
-  P.soundOn=!!P.soundOn; P.alarmBeep=!!P.alarmBeep;
+  P.soundOn=!!P.soundOn; P.alarmBeep=!!P.alarmBeep; P.timerEnable=!!P.timerEnable;
   if(P.alarmLo >= P.alarmHi) P.alarmLo = P.alarmHi - 1; // band must be ordered
   if(P.acqId == P.ioId) P.ioId = (P.acqId==247?246:P.acqId+1); // two slaves, one address = bus conflict
 }

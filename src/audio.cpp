@@ -89,15 +89,15 @@ static bool es8311Init(){
 // internal buffer, so synthesis contention is the remaining
 // variable). Precompute + click/display stagger + QSPI 40 MHz
 // (platformio.ini) remove all three contention sources.
-struct Pcm { int16_t* data=nullptr; int frames=0; };
+struct Pcm { int8_t* data=nullptr; int frames=0; }; // v34: 8-bit storage (half the RAM), expanded to 16-bit on playback
 static Pcm pcmBoot, pcmClick, pcmConfirm, pcmAlarm;
 static bool ampOn=false; // audio task only
 static volatile bool clickPlaying=false; // v27: drop clicks while one plays (no stacked disjoint clicks)
 
 static Pcm renderPattern(const Note* notes, int n){
   Pcm p; for(int i=0;i<n;i++) p.frames += SAMPLE_RATE*notes[i].ms/1000;
-  p.data=(int16_t*)heap_caps_malloc(p.frames*sizeof(int16_t),
-                                    MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+  p.data=(int8_t*)heap_caps_malloc(p.frames*sizeof(int8_t),
+                                   MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
   if(!p.data){ p.frames=0; return p; }
   int at=0;
   for(int i=0;i<n;i++){
@@ -111,7 +111,7 @@ static Pcm renderPattern(const Note* notes, int n){
       float wave=(sinf(phase)+notes[i].harm*(0.14f*sinf(2*phase)+0.03f*sinf(3*phase)))/(1.0f+notes[i].harm*0.17f); // v26 fewer harmonics, renormalised // normalised: alarm gain 0.85 x unnormalised 1.29 peaked 1.10 FS -> int16 wrap = crackle
       float v=wave*notes[i].gain*env;
       if(v>0.95f)v=0.95f; if(v<-0.95f)v=-0.95f; // hard headroom clamp
-      p.data[at]=notes[i].freq ? (int16_t)(v*32767.0f) : 0;
+      p.data[at]=notes[i].freq ? (int8_t)lroundf(v*127.0f) : 0; // v34: 8-bit PCM, ~48 dB SNR (inaudible on the small speaker)
       phase+=step; if(phase>2*(float)M_PI) phase-=2*(float)M_PI;
     }
   }
@@ -154,7 +154,8 @@ static void playPcm(const Pcm& p){
   for(int at=0;at<p.frames;){
     int chunk=min(p.frames-at,256);
     for(int f=0;f<chunk;f++){
-      int16_t v=(int16_t)((p.data[at+f]*scale)>>15);
+      int32_t s=((int32_t)p.data[at+f])<<8; // v34: int8 -> int16 (x256), then volume scale
+      int16_t v=(int16_t)((s*scale)>>15);
       buf[f*2]=v; buf[f*2+1]=v;
     }
     writeAll(buf,chunk);
@@ -183,18 +184,15 @@ static void audioTask(void*){
       continue;
     }
     if(id==SND_CLICK){
-      // Stagger: a tap redraws pressed/released frames; starting
-      // I2S in the same instant as the QSPI full-frame push is
-      // when stripes appeared. Wait (max 40 ms, inaudible) for
-      // the panel DMA to finish before the click starts.
-      // v27: wait for the panel DMA to be idle AND stay idle 12 ms
-      // (a page switch pushes several frames back to back; starting
-      // in a brief gap put the click under the next push = impurity).
-      for(int t=0,stable=0;t<80 && stable<12;t+=2){
-        vTaskDelay(pdMS_TO_TICKS(2));
-        stable = displayBusy()?0:stable+2;
-      }
+      // v34 mutual exclusion with the display DMA: mark busy FIRST so
+      // displayTick defers any new push, wait for an already-running
+      // QSPI push to finish, then play. The old "wait 12 ms idle, max
+      // 80 ms" stagger timed out during a page-switch redraw (~75 ms
+      // + 15 ms push) and started the click on top of the push -- the
+      // occasional yellow-stripe row glitches. displayTick resumes
+      // pushing as soon as clickPlaying is cleared below.
       clickPlaying=true;
+      for(int t=0;t<40 && displayDmaBusy();t+=2) vTaskDelay(pdMS_TO_TICKS(2));
     }
     switch(id){
       case SND_BOOT:    playPcm(pcmBoot);    break;
@@ -241,8 +239,12 @@ void audioInit(){
     Serial.println("audio: ES8311 @0x18 no ACK, sounds disabled");
     return;
   }
-  pcmBoot=renderPattern(PAT_BOOT,3);   pcmClick=renderPattern(PAT_CLICK,1);
-  pcmConfirm=renderPattern(PAT_CONFIRM,2); pcmAlarm=renderPattern(PAT_ALARM,3);
+  // v34: derive note counts from the arrays (the boot pattern grew to 4 notes
+  // in the tuned sound set; the old hard-coded 3 silently dropped the last note)
+  pcmBoot=renderPattern(PAT_BOOT,sizeof(PAT_BOOT)/sizeof(PAT_BOOT[0]));
+  pcmClick=renderPattern(PAT_CLICK,sizeof(PAT_CLICK)/sizeof(PAT_CLICK[0]));
+  pcmConfirm=renderPattern(PAT_CONFIRM,sizeof(PAT_CONFIRM)/sizeof(PAT_CONFIRM[0]));
+  pcmAlarm=renderPattern(PAT_ALARM,sizeof(PAT_ALARM)/sizeof(PAT_ALARM[0]));
   if(!pcmBoot.data||!pcmClick.data||!pcmConfirm.data||!pcmAlarm.data){
     Serial.println("audio: PCM precompute alloc failed, sounds disabled");
     return;
@@ -253,6 +255,7 @@ void audioInit(){
   Serial.println("audio: ES8311 up, speaker ready");
 }
 bool audioReady(){ return ready; }
+bool audioClickActive(){ return clickPlaying; } // v34
 static void enqueue(SoundId id){
   if(!ready || !P.soundOn || P.volume == 0) return;
   // Clicks coalesce if one is already queued (rapid taps play each

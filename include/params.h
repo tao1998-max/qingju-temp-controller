@@ -47,6 +47,7 @@ struct Params {
   // v34 setpoint range (appended at end: old NVS blobs migrate by prefix)
   float    spMin = -50.0f;       // setpoint lower limit degC
   float    spMax = 200.0f;       // setpoint upper limit degC (range -300..2000)
+  bool     timerEnable = false;  // v34 stop-timer mode switch (appended: NVS prefix compat)
 };
 extern Params P;
 void paramsLoad();

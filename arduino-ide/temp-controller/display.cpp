@@ -1,5 +1,6 @@
 #include "display.h"
 #include <Arduino.h>
+#include "audio.h" // audioClickActive(): v34 click/DMA mutual exclusion
 #include <Wire.h>
 #include "board.h"
 #include "params.h"
@@ -85,10 +86,12 @@ void displayTick(){
   // idle loops never touch the panel. Multiple LVGL flushes within one
   // lv_timer_handler() pass coalesce into a single full push here.
   if(!frameDirty) return;
+  if(audioClickActive()) return; // v34: defer the push until the click sound ends (no QSPI DMA overlap -> no yellow stripes)
   frameDirty = false;
   canvas.pushSprite(0, 0);
 }
 bool displayBusy(){ return frameDirty || lcd.dmaBusy(); }
+bool displayDmaBusy(){ return lcd.dmaBusy(); }
 static bool screenAsleep=false, swallowTouch=false;
 static void touchCb(lv_indev_t *, lv_indev_data_t *data){
   int32_t tx=0, ty=0;

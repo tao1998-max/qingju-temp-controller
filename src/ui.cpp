@@ -65,6 +65,8 @@ static constexpr uint32_t T_FAST=120, T_NORMAL=200, T_SLOW=320;
 static lv_obj_t *pages[5],*navBtns[5];
 static lv_obj_t* navInd=nullptr; // v34 sliding active-tab indicator
 static lv_obj_t *lblPv,*lblSp,*lblDelta,*barProg,*lblOut,*barOut,*lblHeat,*lblStatus,*faultBanner,*lblFault;
+static lv_obj_t *heatDot=nullptr; // v34 heater-element status dot on the PV card header
+static lv_obj_t *lblHomeTimer=nullptr; // v34 stop-timer remaining on the home header
 static lv_obj_t *chart; static lv_chart_series_t *serPv,*serSp;
 static lv_obj_t *lblYAxis[5]={nullptr};
 static lv_obj_t *paramSc=nullptr,*commSc=nullptr;
@@ -84,6 +86,7 @@ static int curPage=0; static bool chartForce=false;
 static float pvShown=NAN;
 int32_t* g_scaleTmp=nullptr;
 uint8_t g_autoTuneTmp=0,g_overCutTmp=1,g_formatTmp=0;
+uint8_t g_timerEnTmp=0; // v34 timer mode switch tmp (关/开)
 uint8_t g_soundTmp=1,g_alarmBeepTmp=1; // v18 bool params via stepper map
 int32_t g_slaveBaudTmp=0,g_acqBaudTmp=0,g_brightTmp=80;
 static lv_obj_t *lblAlarmState=nullptr;
@@ -274,7 +277,7 @@ static void showPage(int i){
 struct Stepper{ float*fp; int32_t*ip; uint16_t*up; uint8_t*bp; float step,lo,hi; lv_obj_t*lbl; const char*fmt; float lastShown=1e30f; const char* const*map=nullptr;
   // v34 dynamic limits: before editing, lo/hi are refreshed from *loRef+loOfs / *hiRef+hiOfs
   float*loRef=nullptr,*hiRef=nullptr; float loOfs=0,hiOfs=0; };
-static Stepper steppers[64]; static int nSteppers=0;
+static Stepper steppers[48]; static int nSteppers=0; // v34: 36 rows exist; 48 leaves headroom (was 64)
 static void stepperRefresh(Stepper*s){
   float v=s->fp?*s->fp:s->ip?(float)*s->ip:s->up?(float)*s->up:(float)*s->bp;
   if(v==s->lastShown) return; // uiTick refreshes all rows at 4 Hz; skip no-ops
@@ -486,7 +489,7 @@ static void addStepper(lv_obj_t*parent,const char*name,Stepper s){
   lv_obj_set_grid_cell(ar,LV_GRID_ALIGN_CENTER,2,1,LV_GRID_ALIGN_CENTER,0,1);
   stepperRefresh(sp);
   // store name for editor title via a static pool
-  static char namePool[64][48]; static int nameIdx=0;
+  static char namePool[48][48]; static int nameIdx=0;
   char*nmCopy=namePool[nameIdx++%64]; strncpy(nmCopy,name,47);
   struct RowCtx{ Stepper*sp; const char*name; };
   lv_obj_add_event_cb(row,[](lv_event_t*e){
@@ -633,6 +636,114 @@ static void openChoice(Stepper*sp,const char*title){
   animIn(box);
 }
 
+// v34 stop-timer screen: opened from the home header entry (only shown when
+// 定时模式 is on). One page for hours + minutes with big +/- spin controls
+// (tap = +-1, press-and-hold repeats; no keypad needed); 启动 arms the
+// countdown (0h0m cancels). Countdown itself is NOT persisted.
+static lv_obj_t* timerOv=nullptr;
+static uint16_t dlgTimerH=0,dlgTimerM=0;
+static lv_obj_t* lblTimerH=nullptr; static lv_obj_t* lblTimerM=nullptr;
+static void timerValsRefresh(){
+  char b[8];
+  if(lblTimerH){ snprintf(b,sizeof b,"%02u",(unsigned)dlgTimerH); setTextIfChanged(lblTimerH,b); }
+  if(lblTimerM){ snprintf(b,sizeof b,"%02u",(unsigned)dlgTimerM); setTextIfChanged(lblTimerM,b); }
+}
+static void timerStep(int code, bool sound){ // 0=H- 1=H+ 2=M- 3=M+
+  bool hour=code<2; int d=(code&1)?1:-1;
+  if(hour){ int v=(int)dlgTimerH+d; if(v<0)v=23; if(v>23)v=0; dlgTimerH=(uint16_t)v; }
+  else { int v=(int)dlgTimerM+d; if(v<0)v=59; if(v>59)v=0; dlgTimerM=(uint16_t)v; }
+  if(sound) audioClick(); // hold-repeat ticks silently
+  timerValsRefresh();
+}
+static lv_obj_t* timerSpinButton(lv_obj_t*parent,int code,const char*sign){
+  lv_obj_t*b=lv_btn_create(parent);
+  lv_obj_set_size(b,56,56);
+  raisedBtn(b,ROW_PRESSED,PRESSED,LINE);
+  lv_obj_t*t=label(b,sign,&lv_font_montserrat_28,TXT); lv_obj_center(t);
+  lv_obj_add_event_cb(b,[](lv_event_t*e){
+    lv_event_code_t ec=lv_event_get_code(e);
+    if(ec==LV_EVENT_CLICKED||ec==LV_EVENT_LONG_PRESSED||ec==LV_EVENT_LONG_PRESSED_REPEAT)
+      timerStep((int)(intptr_t)lv_event_get_user_data(e), ec==LV_EVENT_CLICKED);
+  },LV_EVENT_ALL,(void*)(intptr_t)code);
+  return b;
+}
+static lv_obj_t* timerSpinBox(lv_obj_t*parent,const char*name,lv_obj_t**valOut,int codeMinus,int codePlus){
+  lv_obj_t*c=card(parent);
+  lv_obj_set_flex_grow(c,1); lv_obj_set_height(c,lv_pct(100));
+  colFlex(c,CARD_PAD,4);
+  lv_obj_set_flex_align(c,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+  label(c,name,&font_cn_16,DIM);
+  lv_obj_t*r=lv_obj_create(c);
+  lv_obj_set_width(r,lv_pct(100)); lv_obj_set_height(r,56);
+  lv_obj_set_flex_flow(r,LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(r,LV_FLEX_ALIGN_SPACE_BETWEEN,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_bg_opa(r,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(r,0,0);
+  lv_obj_set_style_pad_all(r,0,0); lv_obj_clear_flag(r,LV_OBJ_FLAG_SCROLLABLE);
+  timerSpinButton(r,codeMinus,"-");
+  lv_obj_t*v=label(r,"00",&font_num_48,TXT); // tabular digits: constant width
+  lv_obj_set_width(v,72); lv_obj_set_style_text_align(v,LV_TEXT_ALIGN_CENTER,0);
+  *valOut=v;
+  timerSpinButton(r,codePlus,"+");
+  return c;
+}
+static void closeTimerScreen(){
+  if(timerOv) lv_obj_add_flag(timerOv,LV_OBJ_FLAG_HIDDEN);
+  lv_obj_invalidate(lv_screen_active());
+}
+static void openTimerScreen(){
+  if(!timerOv){
+    timerOv=lv_obj_create(lv_layer_top());
+    lv_obj_set_size(timerOv,lv_pct(100),lv_pct(100));
+    lv_obj_set_style_bg_color(timerOv,BG,0);
+    lv_obj_set_style_border_width(timerOv,0,0);
+    lv_obj_clear_flag(timerOv,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(timerOv,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    colFlex(timerOv,PAGE_PAD,8); // 8px gaps: card shadow reach is 8px
+    lv_obj_t*hdr=lv_obj_create(timerOv);
+    lv_obj_set_width(hdr,lv_pct(100)); lv_obj_set_height(hdr,HDR_H);
+    lv_obj_set_style_bg_opa(hdr,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(hdr,0,0);
+    lv_obj_set_style_pad_all(hdr,0,0); lv_obj_clear_flag(hdr,LV_OBJ_FLAG_SCROLLABLE);
+    label(hdr,"定时停止",&font_cn_20,TXT);
+    // two spin cards: 时 (00-23) / 分 (00-59)
+    lv_obj_t*rowc=lv_obj_create(timerOv);
+    lv_obj_set_width(rowc,lv_pct(100)); lv_obj_set_flex_grow(rowc,1);
+    lv_obj_set_flex_flow(rowc,LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(rowc,10,0);
+    lv_obj_set_style_bg_opa(rowc,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(rowc,0,0);
+    lv_obj_set_style_pad_all(rowc,0,0); lv_obj_clear_flag(rowc,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(rowc,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    timerSpinBox(rowc,"时",&lblTimerH,0,1);
+    timerSpinBox(rowc,"分",&lblTimerM,2,3);
+    { lv_obj_t*hl=label(timerOv,"定时时间到自动停止运行",&font_cn_14,DIM); // glyph-safe wording
+      lv_obj_set_style_pad_top(hl,4,0); } // keep the hint clear of the card shadow above
+    lv_obj_t*brow=lv_obj_create(timerOv);
+    lv_obj_set_width(brow,lv_pct(100)); lv_obj_set_height(brow,44);
+    lv_obj_set_flex_flow(brow,LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(brow,8,0);
+    lv_obj_set_style_bg_opa(brow,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(brow,0,0);
+    lv_obj_set_style_pad_all(brow,0,0); lv_obj_clear_flag(brow,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(brow,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    lv_obj_t*cancel=lv_btn_create(brow); lv_obj_set_flex_grow(cancel,1); lv_obj_set_height(cancel,44);
+    raisedBtn(cancel,CARD,PRESSED,LINE);
+    lv_obj_t*ct=label(cancel,"取消",&font_cn_16,DIM); lv_obj_center(ct);
+    lv_obj_add_event_cb(cancel,[](lv_event_t*){ audioClick(); closeTimerScreen(); },LV_EVENT_CLICKED,nullptr);
+    lv_obj_t*ok=lv_btn_create(brow); lv_obj_set_flex_grow(ok,1); lv_obj_set_height(ok,44);
+    raisedBtn(ok,PRIMARY,PRIMARY_DARK,PRIMARY_DARK);
+    lv_obj_t*ot=label(ok,"启动定时",&font_cn_16,WHITE); lv_obj_center(ot);
+    lv_obj_add_event_cb(ok,[](lv_event_t*){
+      audioConfirm();
+      S.timerSetReq=(int16_t)(dlgTimerH*60+dlgTimerM); // 0h0m cancels
+      closeTimerScreen();
+    },LV_EVENT_CLICKED,nullptr);
+  }
+  // seed from the active countdown's remaining time (or 00:00)
+  uint16_t rem=S.timerMinShown;
+  dlgTimerH=rem/60; dlgTimerM=rem%60;
+  timerValsRefresh();
+  lv_obj_clear_flag(timerOv,LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(timerOv);
+}
+
 // v27: short-list snap trap (params page, end-user mode). Visible
 // content there is 36+3*48=180px, SHORTER than the ~210px viewport,
 // so the list cannot legitimately scroll at all -- yet elastic +
@@ -760,6 +871,23 @@ static void buildHome(lv_obj_t*pg){
   lv_obj_set_style_pad_all(titleRow,0,0); lv_obj_clear_flag(titleRow,LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(titleRow,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
   label(titleRow,"青桔温控",&font_cn_20,TXT);
+  // v34 timer entry (only visible when 定时模式 is on): "定时" idle, "定时 HH:MM" while
+  // counting down; tap opens the one-screen hours/minutes setup.
+  lblHomeTimer=lv_btn_create(hdr);
+  lv_obj_set_size(lblHomeTimer,LV_SIZE_CONTENT,26);
+  lv_obj_set_style_bg_color(lblHomeTimer,SUNKEN,0);
+  lv_obj_set_style_bg_color(lblHomeTimer,ROW_PRESSED,LV_STATE_PRESSED);
+  lv_obj_set_style_radius(lblHomeTimer,13,0);
+  lv_obj_set_style_border_color(lblHomeTimer,LINE,0); lv_obj_set_style_border_width(lblHomeTimer,1,0);
+  lv_obj_set_style_shadow_width(lblHomeTimer,0,0);
+  lv_obj_set_style_pad_left(lblHomeTimer,10,0); lv_obj_set_style_pad_right(lblHomeTimer,10,0);
+  lv_obj_set_style_pad_top(lblHomeTimer,0,0); lv_obj_set_style_pad_bottom(lblHomeTimer,0,0);
+  lv_obj_set_style_transform_width(lblHomeTimer,0,LV_STATE_PRESSED);
+  lv_obj_set_style_transform_height(lblHomeTimer,0,LV_STATE_PRESSED);
+  lv_obj_clear_flag(lblHomeTimer,LV_OBJ_FLAG_SCROLLABLE);
+  { lv_obj_t*tl=label(lblHomeTimer,"定时",&font_cn_14,DIM); lv_obj_center(tl); }
+  lv_obj_add_event_cb(lblHomeTimer,[](lv_event_t*){ audioClick(); openTimerScreen(); },LV_EVENT_CLICKED,nullptr);
+  lv_obj_add_flag(lblHomeTimer,LV_OBJ_FLAG_HIDDEN);
   makeWarnPill(hdr,0);
 
   faultBanner=lv_obj_create(pg);
@@ -786,7 +914,24 @@ static void buildHome(lv_obj_t*pg){
   lv_obj_t*left=card(main);
   lv_obj_set_flex_grow(left,3); lv_obj_set_height(left,lv_pct(100));
   colFlex(left,CARD_PAD,8);
-  label(left,"当前温度",&font_cn_14,DIM);
+  // v34 PV card header: heater-element status dot + "当前温度" on one row
+  // (dot = orange while the SSR/relay is energised, follows the PWM pulses)
+  lv_obj_t*pvHdrRow=lv_obj_create(left);
+  lv_obj_set_width(pvHdrRow,lv_pct(100)); lv_obj_set_height(pvHdrRow,LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(pvHdrRow,LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(pvHdrRow,LV_FLEX_ALIGN_SPACE_BETWEEN,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER); // v34: dot at row end (top-right)
+  lv_obj_set_style_pad_column(pvHdrRow,6,0);
+  lv_obj_set_style_bg_opa(pvHdrRow,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(pvHdrRow,0,0);
+  lv_obj_set_style_pad_all(pvHdrRow,0,0); lv_obj_clear_flag(pvHdrRow,LV_OBJ_FLAG_SCROLLABLE);
+  label(pvHdrRow,"当前温度",&font_cn_14,DIM); // label first, dot last -> dot sits at the row's right end
+  heatDot=lv_obj_create(pvHdrRow);
+  lv_obj_set_size(heatDot,10,10);
+  lv_obj_set_style_radius(heatDot,5,0);
+  lv_obj_set_style_bg_color(heatDot,LINE,0); lv_obj_set_style_bg_opa(heatDot,LV_OPA_COVER,0);
+  lv_obj_set_style_border_width(heatDot,0,0); lv_obj_set_style_pad_all(heatDot,0,0);
+  lv_obj_set_style_shadow_width(heatDot,0,0);
+  lv_obj_clear_flag(heatDot,LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_clear_flag(heatDot,LV_OBJ_FLAG_CLICKABLE);
   lv_obj_t*pvRow=lv_obj_create(left);
   lv_obj_set_width(pvRow,lv_pct(100)); lv_obj_set_height(pvRow,84);
   lv_obj_set_flex_flow(pvRow,LV_FLEX_FLOW_ROW);
@@ -870,6 +1015,7 @@ static void buildHome(lv_obj_t*pg){
 
   // output card: percent + bar + heating state
   lv_obj_t*outCard=card(right); colFlex(outCard,CARD_PAD,4);
+  lv_obj_swap(spCard,outCard); // v34: 输出功率 card on top, 设定温度 card below it
   lv_obj_set_width(outCard,lv_pct(100)); lv_obj_set_flex_grow(outCard,1);
   lv_obj_t*outHdr=lv_obj_create(outCard);
   lv_obj_set_width(outHdr,lv_pct(100)); lv_obj_set_height(outHdr,LV_SIZE_CONTENT);
@@ -1040,6 +1186,10 @@ static void buildParams(lv_obj_t*pg){
     addStepper(sc,"设定温度 ℃",st); }
   addStepper(sc,"报警上限 ℃",{&P.alarmHi,nullptr,nullptr,nullptr,1,-50,450,nullptr,"%.1f"});
   addStepper(sc,"报警下限 ℃",{&P.alarmLo,nullptr,nullptr,nullptr,1,-50,450,nullptr,"%.1f"});
+  g_timerEnTmp=P.timerEnable?1:0;
+  { Stepper st{nullptr,nullptr,nullptr,&g_timerEnTmp,1,0,1,nullptr,"%.0f"};
+    static const char* const onOffT[]={"关","开"}; st.map=onOffT;
+    addStepper(sc,"定时模式",st); } // v34: on -> home timer entry appears
   uint32_t engFrom=engMark(sc);
   lv_obj_t*es=sc;
   groupTitle(es,"工程模式 · PID 参数");
@@ -1459,6 +1609,13 @@ void uiTick(){
     else { g_slaveBaudTmp=P.slaveBaud==19200?1:P.slaveBaud==38400?2:P.slaveBaud==57600?3:P.slaveBaud==115200?4:0; pSlaveBaud=g_slaveBaudTmp; }
     if(g_acqBaudTmp!=pAcqBaud){ pAcqBaud=g_acqBaudTmp; P.acqBaud=bauds[constrain(g_acqBaudTmp,0,4)]; paramsSave(); }
     else { g_acqBaudTmp=P.acqBaud==19200?1:P.acqBaud==38400?2:P.acqBaud==57600?3:P.acqBaud==115200?4:0; pAcqBaud=g_acqBaudTmp; } }
+  // v34 timer mode switch (定时模式 row): tmp -> P.timerEnable; turning off
+  // cancels any running countdown and closes the timer screen
+  { static int pTEn=-1;
+    if(pTEn<0) pTEn=g_timerEnTmp;
+    if(g_timerEnTmp!=pTEn){ pTEn=g_timerEnTmp; P.timerEnable=g_timerEnTmp!=0; paramsSave();
+      if(!P.timerEnable){ S.timerSetReq=0; if(timerOv) lv_obj_add_flag(timerOv,LV_OBJ_FLAG_HIDDEN); } }
+    else { g_timerEnTmp=P.timerEnable?1:0; pTEn=g_timerEnTmp; } }
   // screen sleep by inactivity; a fault wakes the panel so the alarm
   // modal is actually seen instead of glowing behind a dark screen
   static bool wasFault=false;
@@ -1486,11 +1643,27 @@ void uiTick(){
   else snprintf(buf,sizeof buf,"%s · 还差 %.1f°C",
         S.pv<P.setpoint?"升温中":"降温中",fabsf(S.pv-P.setpoint));
   setTextIfChanged(lblDelta,buf);
+  // v34 timer entry on the home header: only when 定时模式 is on; shows
+  // "定时停止 HH:MM" while the countdown runs (says what will happen),
+  // plain "定时停止" otherwise.
+  { static bool tShown=false; bool want=P.timerEnable;
+    if(want){ uint32_t sec=S.timerSecShown; char tb[32];
+      if(sec>=3600) snprintf(tb,sizeof tb,"定时停止 %lu:%02lu:%02lu",(unsigned long)(sec/3600),(unsigned long)((sec/60)%60),(unsigned long)(sec%60));
+      else if(sec>0) snprintf(tb,sizeof tb,"定时停止 %02lu:%02lu",(unsigned long)(sec/60),(unsigned long)(sec%60));
+      else snprintf(tb,sizeof tb,"定时停止");
+      lv_obj_t*tl=lv_obj_get_child(lblHomeTimer,0);
+      setTextIfChanged(tl,tb);
+      setTextColorIfChanged(tl,sec>0?PRIMARY:DIM); }
+    if(want!=tShown){ tShown=want; if(want) lv_obj_clear_flag(lblHomeTimer,LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(lblHomeTimer,LV_OBJ_FLAG_HIDDEN); } }
   snprintf(buf,sizeof buf,"%.0f",S.output); setTextIfChanged(lblOut,buf);
   { static int32_t lastOut=-1; int32_t ov=(int32_t)lroundf(constrain(S.output,0,100));
     if(ov!=lastOut){ lastOut=ov; lv_bar_set_value(barOut,ov,LV_ANIM_ON); } }
   setTextIfChanged(lblHeat,(S.alarmAny||S.faultCode)?"报警":(S.outOn?"加热中":(P.runEnable?"运行中":"已停止")));
   setTextColorIfChanged(lblHeat,(S.alarmAny||S.faultCode)?RED:(S.outOn?ORANGE:DIM));
+  // v34 heater-element status dot (PV card header): orange while the heater
+  // relay/SSR is actually energised (follows the 5 s PWM pulses), grey otherwise
+  { static int8_t dotOn=-1; int8_t d=S.outOn?1:0;
+    if(heatDot && d!=dotOn){ dotOn=d; lv_obj_set_style_bg_color(heatDot,d?ORANGE:LINE,0); } }
   // alarm: centred modal pops on a new fault; after 确认 the dialog
   // closes but the home hint bar stays until the fault clears. A
   // different fault re-pops the modal. First 5 s after boot only the
@@ -1555,7 +1728,9 @@ void uiTick(){
     extern char* g_alarmHist; g_alarmHist=hist;
   }
   setTextIfChanged(lblStatus,(S.alarmAny||S.faultCode)?"● 报警":(S.outOn?"● 加热中":(P.runEnable?"● 运行中":"● 已停止")));
-  setTextColorIfChanged(lblStatus,(S.alarmAny||S.faultCode)?RED:(S.outOn?ORANGE:GREEN));
+  // v34 fix: stopped state used to fall through to GREEN (same as 运行中);
+  // alarm=RED, heating=ORANGE, running=GREEN, stopped=DIM grey
+  setTextColorIfChanged(lblStatus,(S.alarmAny||S.faultCode)?RED:(S.outOn?ORANGE:(P.runEnable?GREEN:DIM)));
   setTextIfChanged(lblAlarmState,(S.alarmAny||S.faultCode)?"● 报警":"● 无报警");
   setTextColorIfChanged(lblAlarmState,(S.alarmAny||S.faultCode)?RED:GREEN);
   if(curPage==3){ // alarm detail text only matters while the alarm page is visible

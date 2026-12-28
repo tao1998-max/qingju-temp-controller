@@ -19,5 +19,10 @@ struct State {
   float history[240];               // 240 pts, 1/5s = 20 min; NAN = no sample (0C is valid)
   State(){ for(int i=0;i<240;i++) history[i]=NAN; }
   volatile uint16_t histHead = 0;
+  // v34 stop timer: remaining minutes for UI/Modbus, and a set request
+  // (UI/Modbus write N minutes -> controlTick arms the countdown; 0 cancels)
+  volatile uint16_t timerMinShown = 0;
+  volatile uint32_t timerSecShown = 0; // v34 remaining seconds (home countdown shows seconds)
+  volatile int16_t  timerSetReq = -1;
 };
 extern State S;

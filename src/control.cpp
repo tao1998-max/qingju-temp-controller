@@ -3,6 +3,7 @@
 #include "state.h"
 #include "board.h"
 #include "modbus_if.h"
+#include "audio.h" // audioConfirm(): notify when the stop timer fires
 #include <LGFX_ES3C35P.hpp> // lgfx::i2c: share touch bus (port1) safely
 
 // ---- Output stage via PCA9555 I2C expander (expansion board) ----
@@ -64,6 +65,7 @@ void controlInit(){
 
 // ---- PID (positional, derivative on PV, anti-windup by clamping) ----
 static float integral = 0, prevPv = NAN, dPvFilt = 0;
+static uint32_t stopTimerEnd = 0; // v34 stop-timer deadline in millis (0 = inactive)
 static float pidCompute(float pv, float dt){
   float err = P.coolingMode ? (pv - P.setpoint) : (P.setpoint - pv);
   // derivative on PV (no setpoint kick), low-pass filtered: raw dPv at
@@ -138,6 +140,28 @@ void controlTick(){
   float dt = last ? constrain((now - last) / 1000.0f, 0.02f, 1.0f) : 0.1f; // v21: clamp stall dt, no integral jump
   last = now;
   S.uptimeSec = now / 1000;
+  // v34 stop timer (gated by 定时模式 P.timerEnable): S.timerSetReq (UI / Modbus)
+  // arms or cancels the countdown; on expiry the controller stops (same as
+  // pressing stop: heater off, status stopped) and plays the confirm chime.
+  // Not persisted: power cycle cancels.
+  if(!P.timerEnable){
+    S.timerSetReq=-1; stopTimerEnd=0; S.timerMinShown=0; S.timerSecShown=0;
+  } else {
+    if(S.timerSetReq>=0){
+      uint16_t m=(uint16_t)S.timerSetReq; S.timerSetReq=-1;
+      stopTimerEnd = m ? now + (uint32_t)m*60000UL : 0;
+    }
+    if(stopTimerEnd){
+      int32_t left=(int32_t)(stopTimerEnd-now);
+      if(left<=0){
+        stopTimerEnd=0; S.timerMinShown=0; S.timerSecShown=0;
+        if(P.runEnable){ P.runEnable=false; paramsSave(); audioConfirm(); }
+      } else {
+        S.timerMinShown=(uint16_t)((left+59999)/60000);
+        S.timerSecShown=(uint32_t)((left+999)/1000);
+      }
+    } else { S.timerMinShown=0; S.timerSecShown=0; }
+  }
 
   bool pvValid = S.sensorOk && !isnan(S.pv);
   // Alarms (absolute + sensor/IO fault); v34: deviation alarm removed

@@ -10,7 +10,7 @@
 #define LV_USE_KEYBOARD 0
 #define LV_USE_TEXTAREA 0
 #define LV_MEM_CUSTOM 0
-#define LV_MEM_SIZE (128U * 1024U)
+#define LV_MEM_SIZE (144U * 1024U) // v34: 144K -- 112K ran out (NULL malloc -> crash) when the timer screen + keypad opened together
 
 #define LV_USE_SPINBOX 0
 #define LV_USE_FONT_COMPRESSED 1

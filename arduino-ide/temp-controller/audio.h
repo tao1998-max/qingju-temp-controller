@@ -8,3 +8,4 @@ void audioClick();    // key / nav tap
 void audioConfirm();  // setting saved / start-stop
 void audioAlarm();    // alarm beep (caller repeats while unacked)
 bool audioReady();    // codec ACKed at init
+bool audioClickActive(); // v34: true while the click sound plays (display defers pushes)

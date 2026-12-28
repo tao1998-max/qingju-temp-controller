@@ -71,6 +71,8 @@ static bool holdGet(uint16_t a, uint16_t &v){
     case 39: v=P.alarmBeep?1:0; return true;
     case 40: v=fx10(P.spMin); return true; // v34 setpoint range
     case 41: v=fx10(P.spMax); return true;
+    case 42: v=S.timerMinShown; return true; // v34 stop timer remaining minutes (0=off)
+    case 43: v=P.timerEnable?1:0; return true; // v34 timer mode switch
     default: return false;
   }
 }
@@ -124,6 +126,8 @@ static bool holdSet(uint16_t a, uint16_t v){
     case 39: if(v>1) return false; P.alarmBeep=(v!=0); break;
     case 40: { float f=sv/10.0f; if(sv<-3000||sv>19990||f>P.spMax-1.0f) return false; P.spMin=f; } break; // v34 -300..2000
     case 41: { float f=sv/10.0f; if(sv<-2990||sv>20000||f<P.spMin+1.0f) return false; P.spMax=f; } break; // v34 -300..2000
+    case 42: if(v>1440||(v>0&&!P.timerEnable)) return false; S.timerSetReq=(int16_t)v; break; // v34 stop timer: write N min (timer mode must be on), 0 cancels
+    case 43: if(v>1) return false; P.timerEnable=(v!=0); if(!v) S.timerSetReq=0; break; // v34 timer mode switch
     default: return false;
   }
   return true;
