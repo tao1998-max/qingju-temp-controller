@@ -1,0 +1,11 @@
+青桔温控固件 v1.33.0 烧录说明
+================================
+文件: temp-controller-firmware-v33.factory.bin (整包: bootloader+分区表+应用)
+地址: 0x0
+芯片: ESP32-S3 (ES3C35P, 16MB Flash)
+
+方法一 esptool:
+  esptool.py --chip esp32s3 write_flash 0x0 temp-controller-firmware-v33.factory.bin
+方法二 Flash Download Tool: 选 ESP32-S3, 文件地址填 0x0, 开始。
+进下载模式: 按住 BOOT 上电/复位。
+串口日志: Type-C USB CDC, 115200。

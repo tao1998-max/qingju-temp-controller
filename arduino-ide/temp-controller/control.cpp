@@ -1,0 +1,189 @@
+#include "control.h"
+#include "params.h"
+#include "state.h"
+#include "board.h"
+#include "modbus_if.h"
+#include <LGFX_ES3C35P.hpp> // lgfx::i2c: share touch bus (port1) safely
+
+// ---- Output stage via PCA9555 I2C expander (expansion board) ----
+// P0.0 = SSR drive, P0.1 = alarm relay, P0.2 = run lamp. Active high into
+// optocoupler inputs on the expansion board (see README). If the expander is
+// absent the controller still runs (outputs simply do nothing) - bench mode.
+static bool expanderPresent = false;
+static uint8_t expOut = 0;
+// Expander shares the touch I2C bus (SDA38/SCL39). It must go through the
+// same lgfx I2C1 driver as touch: Arduino Wire.begin(38,39) here used to
+// re-route GPIO38/39 to I2C0, silently killing touch (getTouch never ACKs).
+static bool expWriteReg(uint8_t reg, uint8_t v0, uint8_t v1){
+  const uint8_t buf[3]={reg,v0,v1};
+  return lgfx::i2c::transactionWrite(1, board::IOEXP_ADDR, buf, 3, 400000).has_value();
+}
+static void expWrite(){
+  if(!expanderPresent) return;
+  expWriteReg(0x02, expOut, 0x00);
+}
+#ifndef OUTPUT_MODE
+#define OUTPUT_MODE 3
+#endif
+// 3=485 IO module (default) 0=I2C expander 1=GPIO IO2/3 2=GPIO IO1
+static void setOutputs(bool ssr, bool relay){
+#if OUTPUT_MODE==3
+  modbusWriteOutputs(ssr, relay); // queued on master bus, sent on change + heartbeat
+#elif OUTPUT_MODE==1
+  digitalWrite(board::OUT_HEATER_GPIO, ssr?HIGH:LOW);
+  digitalWrite(board::OUT_ALARM_GPIO, relay?HIGH:LOW);
+#elif OUTPUT_MODE==2
+  digitalWrite(board::OUT_HEATER_GPIO_ALT, ssr?HIGH:LOW);
+  expOut = (relay?0x02:0) | (P.runEnable?0x04:0); expWrite();
+#else
+  // I2C expander: write only on change. I2C transaction ~0.1ms at 400kHz,
+  // negligible vs 2-10 s time-proportioning cycle; SSR zero-cross switching
+  // does not need fast PWM. Do NOT use this path for kHz PWM.
+  uint8_t v = (ssr?0x01:0) | (relay?0x02:0) | (P.runEnable?0x04:0);
+  if(v != expOut){ expOut = v; expWrite(); }
+#endif
+  S.outOn = ssr;
+}
+
+void controlInit(){
+#if OUTPUT_MODE==0 || OUTPUT_MODE==2
+  // Only probe the expander when this build actually uses it (default
+  // OUTPUT_MODE=3 drives outputs via the 485 IO module, no I2C needed).
+  expanderPresent = expWriteReg(0x06, 0xF8, 0xFF); // P0.0-2 outputs; ACK = present
+  if(expanderPresent) setOutputs(false,false);
+#endif
+#if OUTPUT_MODE==1
+  pinMode(board::OUT_HEATER_GPIO, OUTPUT); digitalWrite(board::OUT_HEATER_GPIO, LOW);
+  pinMode(board::OUT_ALARM_GPIO, OUTPUT); digitalWrite(board::OUT_ALARM_GPIO, LOW);
+#elif OUTPUT_MODE==2
+  pinMode(board::OUT_HEATER_GPIO_ALT, OUTPUT); digitalWrite(board::OUT_HEATER_GPIO_ALT, LOW);
+#else
+  pinMode(board::AMP_EN, OUTPUT); digitalWrite(board::AMP_EN, HIGH); // amp off
+#endif
+}
+
+// ---- PID (positional, derivative on PV, anti-windup by clamping) ----
+static float integral = 0, prevPv = NAN, dPvFilt = 0;
+static float pidCompute(float pv, float dt){
+  float err = P.coolingMode ? (pv - P.setpoint) : (P.setpoint - pv);
+  // derivative on PV (no setpoint kick), low-pass filtered: raw dPv at
+  // 100 ms tick with 0.1 C sensor resolution is mostly quantization noise
+  float dPvRaw = isnan(prevPv) ? 0 : (pv - prevPv) / dt;
+  prevPv = pv;
+  dPvFilt += 0.25f * (dPvRaw - dPvFilt);
+  float pTerm = P.kp * err;
+  float dTerm = (P.coolingMode ? 1 : -1) * P.kd * dPvFilt;
+  float outUnsat = pTerm + integral + dTerm;
+  float out = constrain(outUnsat, P.outMin, P.outMax);
+  // conditional integration anti-windup + back-calculation pull
+  if(out == outUnsat || (out >= P.outMax && err < 0) || (out <= P.outMin && err > 0))
+    integral += P.ki * err * dt;
+  integral += 0.1f * (out - outUnsat);
+  integral = constrain(integral, -20.0f, 120.0f);
+  return out;
+}
+// Bumpless transfer: preset integral so PID output starts at current output
+static void pidBumpless(float pv){
+  float err = P.coolingMode ? (pv - P.setpoint) : (P.setpoint - pv);
+  integral = constrain(S.output - P.kp * err, -20.0f, 120.0f);
+  prevPv = pv; dPvFilt = 0;
+}
+
+// ---- Relay-feedback autotune (Astrom-Hagglund), simplified ----
+static struct { bool active=false; int phase=0; float peakHi=-1e9, peakLo=1e9;
+  uint32_t tCross=0, periodMs=0, tStart=0; int cycles=0; bool relayOn=false; } AT;
+static void autoTuneAbort(){ AT.active=false; S.autoTuning=false; }
+static void autoTuneTick(float pv){
+  if(P.autoTuneReq && !AT.active){
+    AT = {}; AT.active = true; S.autoTuning = true; P.autoTuneReq = false;
+    AT.tStart = millis();
+  }
+  if(!AT.active) return;
+  // safety: 20 min timeout, abort past absolute alarm limits
+  if(millis() - AT.tStart > 20UL*60*1000) { autoTuneAbort(); return; }
+  if(!P.coolingMode && pv >= P.alarmHi) { autoTuneAbort(); return; }
+  if(P.coolingMode && pv <= P.alarmLo) { autoTuneAbort(); return; }
+  float hyst = 0.5f;
+  bool wantOn = P.coolingMode ? (pv > P.setpoint + hyst) : (pv < P.setpoint - hyst);
+  bool wantOff= P.coolingMode ? (pv < P.setpoint - hyst) : (pv > P.setpoint + hyst);
+  AT.peakHi = max(AT.peakHi, pv); AT.peakLo = min(AT.peakLo, pv);
+  if(wantOn && !AT.relayOn){
+    AT.relayOn = true;
+    uint32_t now = millis();
+    if(AT.tCross) { AT.periodMs = now - AT.tCross; AT.cycles++; }
+    AT.tCross = now;
+    if(AT.cycles >= 3){ // finish: Ziegler-Nichols from Ku, Pu
+      float amp = (AT.peakHi - AT.peakLo) / 2.0f;
+      float Pu = AT.periodMs / 1000.0f;
+      if(amp > 0.1f && Pu > 2.0f && Pu < 3600.0f){
+        float Ku = 4.0f * 50.0f / (3.14159f * amp);     // relay amplitude 50%
+        // clamp results: a bad tune must not leave unusable gains behind
+        P.kp = constrain(0.6f * Ku, 0.1f, 200.0f);
+        P.ki = constrain(P.kp / (0.5f * Pu), 0.001f, 10.0f);
+        P.kd = constrain(P.kp * 0.125f * Pu, 0.0f, 500.0f);
+        paramsSave();
+      }
+      AT.active = false; S.autoTuning = false;
+      pidBumpless(pv);
+    }
+    AT.peakHi = -1e9; AT.peakLo = 1e9; // per-cycle peaks
+  }
+  if(wantOff) AT.relayOn = false;
+  S.output = AT.relayOn ? P.outMax : 0.0f;
+}
+
+void controlTick(){
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  float dt = last ? constrain((now - last) / 1000.0f, 0.02f, 1.0f) : 0.1f; // v21: clamp stall dt, no integral jump
+  last = now;
+  S.uptimeSec = now / 1000;
+
+  bool pvValid = S.sensorOk && !isnan(S.pv);
+  // Alarms (absolute + sensor/IO fault); v34: deviation alarm removed
+  S.alarmHi = pvValid && S.pv >= P.alarmHi;
+  S.alarmLo = pvValid && S.pv <= P.alarmLo;
+  S.devAlarm = false; // deprecated (deviation alarm removed); kept for status-bit compat
+  S.alarmAny = S.alarmHi || S.alarmLo || S.sensorFault || S.ioFault; // v21: IO offline is an alarm too (LED/coil16)
+
+  if(!P.runEnable || !pvValid || S.ioFault){ // IO offline: output cannot execute, do not wind up
+    S.output = 0; integral = 0; prevPv = NAN;
+    setOutputs(false, S.alarmAny);
+    if(AT.active){ AT.active=false; S.autoTuning=false; }
+    return;
+  }
+  // v12 product simplification: fixed PID control, no manual/on-off
+  // modes for the end user. Autotune (engineering mode only) still
+  // overrides output while running, with bumpless return to PID.
+  static bool prevTuning = false;
+  if(prevTuning && !AT.active) pidBumpless(S.pv);
+  prevTuning = AT.active;
+  if(P.overTempCut && ((S.alarmHi && !P.coolingMode) || (S.alarmLo && P.coolingMode))){
+    S.output=0; integral=0; if(AT.active) autoTuneAbort();
+  }
+  else if(AT.active || P.autoTuneReq) autoTuneTick(S.pv);
+  else S.output = pidCompute(S.pv, dt);
+
+  // Time-proportioning with minimum pulse width (250 ms): shorter pulses
+  // cannot survive Modbus write latency / SSR zero-cross and just wear the
+  // IO module relay. Error-diffusion accumulator preserves average duty:
+  // a 1% demand on a 4 s cycle becomes one 250 ms pulse every ~6 cycles.
+  uint32_t cycMs = (uint32_t)constrain(P.cycleSec,2,60) * 1000;
+  static uint32_t curCycle = 0xFFFFFFFF, pulseMs = 0;
+  static float carryMs = 0;
+  uint32_t cycIdx = now / cycMs;
+  if(cycIdx != curCycle){
+    curCycle = cycIdx;
+    float wantMs = cycMs * constrain(S.output,0,100) / 100.0f + carryMs;
+    if(wantMs >= cycMs - 250) { pulseMs = cycMs; carryMs = wantMs - cycMs; }
+    else if(wantMs >= 250)    { pulseMs = (uint32_t)wantMs; carryMs = 0; }
+    else                      { pulseMs = 0; carryMs = wantMs; }
+    if(carryMs > cycMs) carryMs = cycMs;
+    if(carryMs < -250) carryMs = -250;
+  }
+  // v21 SAFETY: pulseMs is latched at cycle start; if output was forced
+  // to 0 mid-cycle (over-temp cut, autotune relay off, PID saturated low)
+  // the heater must stop NOW, not at pulse/cycle end (up to 60 s late).
+  bool ssr = S.output > 0 && (now % cycMs) < pulseMs;
+  setOutputs(ssr, S.alarmAny);
+}
