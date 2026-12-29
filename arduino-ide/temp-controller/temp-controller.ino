@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <lvgl.h>
+#include <lvgl.h>
 #include "params.h"
 #include "state.h"
 #include "board.h"
@@ -8,6 +9,8 @@
 #include "control.h"
 #include "modbus_if.h"
 #include "audio.h"
+#include "net.h"
+#include "program.h"
 #include "version.h"
 #include <esp_task_wdt.h>
 
@@ -23,6 +26,7 @@ void setup(){
   Serial.setTxTimeoutMs(0);
 #endif
   paramsLoad();
+  programInit(); // recipes + power-loss resume checkpoint
   displayInit();
   uiInit();
   controlInit();
@@ -37,15 +41,24 @@ void setup(){
   esp_task_wdt_add(nullptr);
   // English-only banner: Chinese bytes garble on serial monitors
   // that are not set to UTF-8 (seen on hardware v22 log).
+  // Render + push the first UI frame while the backlight is still
+  // off, then light the panel over the finished frame (v25: no
+  // one-frame garble at power-up).
   lv_timer_handler();
   displayTick();
-  displayBacklightOn(); // first frame pushed dark, then light (v25)
+  displayBacklightOn();
+  // r9: WiFi deferred to loop() ~4 s after boot, no forced repaint
   Serial.printf("QingJu TempController %s (ES3C35P ESP32-S3 N16R8) built %s ready\n", FW_VERSION_STR, FW_BUILD_DATE);
   audioBoot();
 }
 void loop(){
   esp_task_wdt_reset();
-  lv_timer_handler();
+  static bool netStarted=false;
+  if(!netStarted && millis()>4000){ netStarted=true; netInit(); }
+  static uint32_t lastHeal=0;
+  if(millis()-lastHeal>=4000){ lastHeal=millis(); lv_obj_invalidate(lv_screen_active()); }
+  displayWaitDmaIdle(); // r14: render must not overlap QSPI DMA (PSRAM contention -> yellow stripes)
+  if(!displayRenderBlockedByClick()) lv_timer_handler(); // r14: strict click stagger
   displayTick();
   modbusTick();
   paramsTick();
@@ -55,6 +68,7 @@ void loop(){
   if(now-lastHist>=5000){
     lastHist=now;
     S.history[S.histHead]=S.sensorOk?S.pv:NAN; // fault = gap, not stale PV
+    S.spHistory[S.histHead]=programEffectiveSp();
     S.histHead=(S.histHead+1)%240;
   }
   if(now-lastLed>=500){ // RGB status LED: green run / red alarm / blue stop
@@ -69,5 +83,5 @@ void loop(){
       (unsigned)ESP.getFreeHeap(),(unsigned)ESP.getMinFreeHeap(),
       (unsigned long)(now/1000));
   }
-  delay(2);
+  delay(1); // r12: halve loop latency (touch/modbus poll)
 }

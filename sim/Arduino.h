@@ -5,6 +5,8 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+using String=std::string;
 #define constrain(v,lo,hi) ((v)<(lo)?(lo):((v)>(hi)?(hi):(v)))
 template<typename T> static inline T sim_min(T a,T b){return a<b?a:b;}
 template<typename T> static inline T sim_max(T a,T b){return a>b?a:b;}

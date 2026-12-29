@@ -183,6 +183,18 @@ static void audioTask(void*){
       digitalWrite(board::AMP_EN, HIGH); ampOn=false;
       continue;
     }
+    if(id==SND_CONFIRM){
+      // r14: confirm chime also starts only after the display is
+      // idle-stable (save/start-stop frame pushed first, sound
+      // after), instead of starting on top of that push. It does
+      // not block later pushes (380 ms chime must not freeze UI);
+      // the first, largest frame is already on the panel by then.
+      int stable=0;
+      for(int t=0;t<200 && stable<3;t+=4){
+        if(displayBusy()) stable=0; else stable++;
+        vTaskDelay(pdMS_TO_TICKS(4));
+      }
+    }
     if(id==SND_CLICK){
       // v34 mutual exclusion with the display DMA: mark busy FIRST so
       // displayTick defers any new push, wait for an already-running

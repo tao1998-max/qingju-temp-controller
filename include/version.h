@@ -11,9 +11,9 @@
 //   PATCH: bug-fix-only respin of the same minor
 // ============================================================
 #define FW_VERSION_MAJOR 1
-#define FW_VERSION_MINOR 33
+#define FW_VERSION_MINOR 37
 #define FW_VERSION_PATCH 0
-#define FW_VERSION_STR   "v1.33.0"
+#define FW_VERSION_STR   "v1.37.0"
 #define FW_PRODUCT_NAME  "青桔温控"
 #define FW_HW_NAME       "ES3C35P (ESP32-S3 N16R8)"
 #define FW_BUILD_DATE    __DATE__ " " __TIME__

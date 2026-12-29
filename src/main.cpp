@@ -8,8 +8,11 @@
 #include "control.h"
 #include "modbus_if.h"
 #include "audio.h"
+#include "net.h"
+#include "program.h"
 #include "version.h"
 #include <esp_task_wdt.h>
+#include <esp_ota_ops.h>
 
 void paramsTick();
 static uint32_t lastControl=0,lastUi=0,lastHist=0,lastLed=0;
@@ -22,7 +25,9 @@ void setup(){
   // froze the UI whenever no serial monitor was attached. 0 = drop, never block.
   Serial.setTxTimeoutMs(0);
 #endif
+  esp_ota_mark_app_valid_cancel_rollback(); // r7: confirm OTA image once we reach setup
   paramsLoad();
+  programInit(); // recipes + power-loss resume checkpoint
   displayInit();
   uiInit();
   controlInit();
@@ -40,15 +45,26 @@ void setup(){
   // Render + push the first UI frame while the backlight is still
   // off, then light the panel over the finished frame (v25: no
   // one-frame garble at power-up).
-  lv_timer_handler();
-  displayTick();
+  // r10: render the first frame completely before backlight: one
+  // lv_timer_handler() pass may only flush part of the screen when
+  // the UI tree is large; loop until no dirty frame remains.
+  for(int i=0;i<20;i++){ lv_timer_handler(); displayTick(); if(!displayBusy()) break; delay(10); }
+  { lv_mem_monitor_t m; lv_mem_monitor(&m);
+    Serial.printf("lvgl mem: used=%u%% frag=%u%% free=%u\n", (unsigned)m.used_pct, (unsigned)m.frag_pct, (unsigned)m.free_size); }
   displayBacklightOn();
+  // r9: WiFi deferred to loop() ~4 s after boot, and NO forced full
+  // repaint around AP start (r8 repainted exactly while the radio
+  // spun up and made garble worse). First frame settles clean.
   Serial.printf("QingJu TempController %s (ES3C35P ESP32-S3 N16R8) built %s ready\n", FW_VERSION_STR, FW_BUILD_DATE);
   audioBoot();
 }
 void loop(){
   esp_task_wdt_reset();
-  lv_timer_handler();
+  static bool netStarted=false;
+  if(!netStarted && millis()>4000){ netStarted=true; netInit(); }
+  // r10: self-heal invalidate removed (repo path has none)
+  displayWaitDmaIdle(); // r14: render must not overlap QSPI DMA (PSRAM contention -> yellow stripes)
+  if(!displayRenderBlockedByClick()) lv_timer_handler(); // r14: strict click stagger
   displayTick();
   modbusTick();
   paramsTick();
@@ -58,6 +74,7 @@ void loop(){
   if(now-lastHist>=5000){
     lastHist=now;
     S.history[S.histHead]=S.sensorOk?S.pv:NAN; // fault = gap, not stale PV
+    S.spHistory[S.histHead]=programEffectiveSp();
     S.histHead=(S.histHead+1)%240;
   }
   if(now-lastLed>=500){ // RGB status LED: green run / red alarm / blue stop
@@ -72,5 +89,5 @@ void loop(){
       (unsigned)ESP.getFreeHeap(),(unsigned)ESP.getMinFreeHeap(),
       (unsigned long)(now/1000));
   }
-  delay(2);
+  delay(1); // r12: halve loop latency (touch/modbus poll)
 }

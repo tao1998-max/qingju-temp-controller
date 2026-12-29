@@ -1,0 +1,210 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>青桔温控后台</title>
+<style>
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:#E4E8EE;color:#2E3A47;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;padding:14px 14px 34px}
+.wrap{max-width:920px;margin:auto}header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:2px 2px 12px}
+h1{font-size:23px;margin:0}h1 small{color:#7A8794;font-size:13px;font-weight:400}
+nav{position:sticky;top:8px;z-index:5;display:flex;gap:8px;overflow-x:auto;padding:8px;margin-bottom:14px;background:#E8ECF2;border:1px solid #fff;border-radius:16px;box-shadow:5px 5px 12px #B4BCC8,-5px -5px 12px #fff;scrollbar-width:none}
+nav a{flex:0 0 auto;color:#2E3A47;text-decoration:none;padding:8px 14px;border-radius:999px;background:#D9DFE8;font-size:14px}
+nav a:active,nav a.on{background:#3B82F6;color:#fff}
+.card{background:#E8ECF2;border:1px solid #fff;border-radius:20px;box-shadow:6px 6px 14px #B4BCC8,-6px -6px 14px #fff;padding:16px;margin-bottom:16px;scroll-margin-top:76px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.big{font-size:46px;font-weight:750;line-height:1.05}.unit{color:#7A8794;font-size:16px}.lbl{color:#7A8794;font-size:13px}
+.val{font-size:25px;font-weight:650}.orange{color:#F97316}.blue{color:#3B82F6}.red{color:#DC2626}.green{color:#16A34A}
+button{background:#3B82F6;color:#fff;border:0;border-radius:14px;padding:11px 18px;font-size:15px;cursor:pointer;box-shadow:3px 3px 8px #B4BCC8;min-height:44px}
+button:active{transform:translateY(1px);box-shadow:inset 2px 2px 6px #0003}button:disabled{opacity:.45;cursor:not-allowed}
+button.ghost{background:#E8ECF2;color:#2E3A47;border:1px solid #C9D2DD}button.danger{background:#DC2626}
+input,select{background:#D9DFE8;border:1px solid #C9D2DD;border-radius:10px;padding:10px;font-size:16px;width:100%;color:#2E3A47;min-height:44px}
+input:focus,select:focus{outline:2px solid #3B82F6;outline-offset:1px}input:disabled,select:disabled{opacity:.55}
+.row{display:grid;grid-template-columns:1fr 150px;gap:10px;align-items:center;margin:9px 0}
+.row .hint{grid-column:1/-1;color:#7A8794;font-size:12px;margin-top:-4px}
+h2{font-size:17px;margin:2px 0 10px;display:flex;align-items:center;gap:8px}.dirty{color:#F97316;font-size:12px;font-weight:400}
+canvas{width:100%;height:190px;display:block;margin-top:8px}
+#msg{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#2E3A47;color:#fff;padding:11px 18px;border-radius:14px;display:none;z-index:20;max-width:92vw;text-align:center;box-shadow:0 8px 24px #0004}
+.pill{display:inline-block;padding:4px 12px;border-radius:999px;background:#D6DCE6;font-size:13px}.pill.ok{background:#DCFCE7;color:#166534}.pill.bad{background:#FEE2E2;color:#991B1B}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}.actions button{flex:1 1 150px}
+.switch{display:flex;align-items:center;gap:10px;justify-content:flex-end}.switch input{width:52px;height:30px;accent-color:#3B82F6;min-height:0}
+input[type=range]{padding:0;accent-color:#3B82F6}.rangeWrap{display:grid;grid-template-columns:1fr 64px;gap:8px;align-items:center}
+progress{width:100%;height:14px;accent-color:#3B82F6}.legend{display:flex;gap:16px;color:#7A8794;font-size:13px;flex-wrap:wrap}
+.dot{display:inline-block;width:18px;height:4px;border-radius:2px;vertical-align:middle;margin-right:5px}
+.locked{opacity:.62}.foot{color:#7A8794;font-size:12px;text-align:center}
+@media(max-width:560px){body{padding:10px 10px 28px}.card{padding:14px;border-radius:18px}.big{font-size:40px}.grid{grid-template-columns:1fr 1fr}.row{grid-template-columns:1fr 132px}h1{font-size:21px}}
+</style></head><body><div class="wrap">
+<header><h1>青桔温控 <small id="ver"></small></h1><span class="pill" id="wifi">连接中…</span><span class="pill" id="authPill">未登录</span></header>
+<nav><a href="#status">状态</a><a href="#paramsCard">参数</a><a href="#wifiCard">WiFi</a><a href="#engCard">工程</a><a href="#otaCard">OTA</a><a href="#accountCard">账户</a></nav>
+
+<section class="card" id="status"><div class="grid">
+<div><div class="lbl">当前温度</div><div class="big" id="pv">--.-<span class="unit"> ℃</span></div><div class="lbl" id="delta"></div></div>
+<div><div class="lbl">设定温度</div><div class="val blue" id="sp">--</div><div class="lbl" id="alarmRange"></div></div>
+<div><div class="lbl">输出</div><div class="val orange" id="out">--</div><div class="lbl" id="timer"></div></div>
+<div><div class="lbl">状态</div><div class="val" id="st">--</div><div class="lbl" id="uptime"></div></div>
+</div><canvas id="cv"></canvas><div class="legend"><span><i class="dot" style="background:#F97316"></i>当前温度</span><span><i class="dot" style="background:#3B82F6"></i>设定温度</span><span>最近 20 分钟</span></div></section>
+
+<section class="card" id="accountCard"><h2>账户</h2><div id="loginBox">
+<div class="row"><input id="pw" type="password" autocomplete="current-password" placeholder="管理密码（默认 admin123）"><button id="loginBtn" onclick="login()">登录</button></div></div>
+<div id="accountBox" hidden>
+<div class="row"><input id="pw2" type="password" autocomplete="new-password" placeholder="新管理密码（至少 4 位）"><button class="ghost" onclick="chpw()">改密码</button></div>
+<div class="actions"><button class="ghost" onclick="logout()">退出登录</button></div></div>
+<div class="lbl">状态与曲线可直接查看；修改参数、配网、工程设置和 OTA 需要登录。</div></section>
+
+<section class="card" id="paramsCard"><h2>参数 <span class="dirty" id="pDirty"></span></h2><div id="params"></div>
+<div class="actions"><button id="saveP" onclick="saveParams()">保存参数</button><button class="ghost" onclick="loadParams(true)">重新读取</button><button class="ghost" id="runBtn" onclick="toggleRun()">启停</button></div></section>
+
+<section class="card" id="wifiCard"><h2>WiFi 配网</h2>
+<div class="row"><select id="ssidSel"><option value="">先扫描或手动输入 SSID</option></select><button class="ghost" id="scanBtn" onclick="scan()">扫描</button></div>
+<div class="row"><input id="ssid" autocomplete="off" placeholder="SSID"><input id="wpass" type="password" autocomplete="off" placeholder="WiFi 密码"></div>
+<div class="actions"><button onclick="saveWifi()">保存并连接</button></div>
+<div class="lbl">保存后设备会连接新 WiFi；后台地址可能变化，请在设备设置页查看新 IP。</div></section>
+
+<section class="card" id="engCard"><h2>工程参数 <span class="dirty" id="eDirty"></span></h2><div id="eng"></div>
+<div class="actions"><button onclick="saveEng()">保存工程参数</button><button class="ghost" onclick="loadEng(true)">重新读取</button><button class="ghost" onclick="autoTune()">启动自整定</button></div>
+<div class="lbl">波特率 / 校验位改后重启生效。自整定期间请勿断电，并确保负载可安全升温。</div></section>
+
+<section class="card" id="otaCard"><h2>固件 OTA 升级</h2>
+<div class="row"><input id="fw" type="file" accept=".bin"><button id="otaBtn" onclick="ota()">上传升级</button></div>
+<progress id="otaProg" value="0" max="100" hidden></progress><div class="lbl" id="otaText">上传 app 固件（非 factory 整包）；升级后自动重启。</div></section>
+<div class="foot">青桔温控 · 局域网后台</div></div><div id="msg" role="status"></div>
+<script>
+const _f=window.fetch;let _auth=true;
+window.fetch=async(u,o={})=>{const j=x=>({ok:true,status:200,json:async()=>x});
+ if(u.includes('/api/status'))return j({version:'v1.35.0',pv:186.5,sp:200,output:72,outOn:true,run:true,alarmHi:220,alarmLo:-50,fault:0,alarmAny:false,timerSec:0,timerEnable:false,delta:13.5,heap:120000,authed:_auth,uptime:3600,wifi:{connected:true,ssid:'HomeWiFi',ip:'192.168.1.88',rssi:-52,ap:false,apName:'QingJu-Temp-1234'}});
+ if(u.includes('/api/history'))return j({sp:200,pts:Array.from({length:240},(_,i)=>60+126.5/(1+Math.exp(-(i/239-.45)*8)))});
+ if(u.includes('/api/session'))return j({ok:true,authed:_auth});
+ if(u.includes('/api/params')&&(!o.method||o.method=='GET'))return j({setpoint:200,alarmHi:220,alarmLo:-50,run:true,brightness:80,volume:60,soundOn:true,alarmBeep:true,sleepMin:0,timerEnable:false,timerMin:0,spMin:-50,spMax:200});
+ if(u.includes('/api/eng')&&(!o.method||o.method=='GET'))return j({kp:18,ki:.35,kd:30,cycleSec:4,outMax:100,spMin:-50,spMax:200,sensorOffset:0,filterK:1,overTempCut:true,slaveId:1,slaveBaud:9600,slaveParity:0,acqId:2,acqBaud:9600,acqParity:0,acqFunc:3,acqRegAddr:0,acqFormat:0,acqByteOrder:0,acqPollMs:500,acqTimeoutMs:300,acqRetries:2,ioId:3,ioCoilAddr:0,ioAlarmAddr:1,ioFunc:5});
+ if(u.includes('/api/wifi/scan'))return j({nets:[{ssid:'HomeWiFi',rssi:-52,open:false},{ssid:'Guest',rssi:-71,open:true}]});
+ return j({ok:true})};
+</script><script>
+const $=id=>document.getElementById(id);let authed=false,run=true,lastHist=null,lastStatus=null,pLoaded=false,eLoaded=false;
+function msg(t,ms=2800){const m=$('msg');m.textContent=t;m.style.display='block';clearTimeout(m._t);m._t=setTimeout(()=>m.style.display='none',ms)}
+async function jget(u){const r=await fetch(u,{cache:'no-store'});if(!r.ok)throw new Error(r.status);return r.json()}
+async function jpost(u,o){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)});
+ if(r.status==401){setAuth(false);msg('登录已失效，请重新登录');throw new Error('auth')}
+ if(!r.ok){msg('操作失败');throw new Error(r.status)}return r.json()}
+function setAuth(v){authed=v;$('authPill').textContent=v?'已登录':'未登录';$('authPill').className='pill '+(v?'ok':'');
+ $('loginBox').hidden=v;$('accountBox').hidden=!v;
+ document.querySelectorAll('#paramsCard,#wifiCard,#engCard,#otaCard').forEach(c=>c.classList.toggle('locked',!v));
+ document.querySelectorAll('#params input,#params select,#eng input,#eng select,#ssid,#wpass,#ssidSel,#fw').forEach(e=>e.disabled=!v);
+ if(v&&!eLoaded)loadEng(false)}
+const FAULT={0:'',1:'采集模块离线',2:'传感器断线/超范围',3:'IO模块离线'};
+function fmtUp(s){if(s<60)return'运行 '+s+' 秒';if(s<3600)return'运行 '+Math.floor(s/60)+' 分钟';return'运行 '+(s/3600).toFixed(1)+' 小时'}
+async function status(){if(document.hidden)return;try{const s=await jget('/api/status');lastStatus=s;
+ $('ver').textContent=s.version;run=s.run;
+ const w=$('wifi');w.textContent=s.wifi.connected?('WiFi '+s.wifi.ssid+' · '+s.wifi.ip+' · '+s.wifi.rssi+'dBm'):('配网热点 '+s.wifi.apName+' · '+s.wifi.ip);
+ w.className='pill '+(s.wifi.connected?'ok':'bad');
+ $('pv').innerHTML=(s.pv==null?'--.-':s.pv.toFixed(1))+'<span class="unit"> ℃</span>';
+ $('delta').textContent=s.delta==null?'传感器无数据':(Math.abs(s.delta)<0.05?'已到达设定温度':(s.delta>0?'还差 '+s.delta.toFixed(1)+' ℃':'已高出 '+(-s.delta).toFixed(1)+' ℃'));
+ $('sp').textContent=s.sp.toFixed(1)+' ℃';$('alarmRange').textContent='报警 '+s.alarmLo.toFixed(0)+' ~ '+s.alarmHi.toFixed(0)+' ℃';
+ $('out').textContent=s.output+' %';$('timer').textContent=s.timerEnable?(s.timerSec>0?'定时剩余 '+Math.ceil(s.timerSec/60)+' 分钟':'定时模式已开'):'';
+ const st=$('st');st.textContent=s.fault?(FAULT[s.fault]||'报警'):(s.outOn?'加热中':(s.run?'运行中':'已停止'));
+ st.className='val '+(s.fault?'red':s.outOn?'orange':s.run?'green':'');
+ $('uptime').textContent=fmtUp(s.uptime);$('runBtn').textContent=s.run?'停止运行':'启动运行';$('runBtn').className=s.run?'danger':'';
+ if(s.authed!==authed)setAuth(s.authed);
+}catch(e){$('wifi').textContent='设备无响应';$('wifi').className='pill bad'}}
+function drawCurve(){const h=lastHist;if(!h)return;const c=$('cv'),dpr=devicePixelRatio||1;
+ const W=c.clientWidth,H=c.clientHeight;if(c.width!=W*dpr){c.width=W*dpr;c.height=H*dpr}
+ const x=c.getContext('2d');x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,H);
+ const pts=h.pts.filter(v=>v!=null);x.fillStyle='#7A8794';x.font='12px sans-serif';
+ if(!pts.length){x.fillText('暂无曲线数据',12,24);return}
+ let mn=Math.min(...pts,h.sp),mx=Math.max(...pts,h.sp);const m=Math.max(2,(mx-mn)*.12);mn-=m;mx+=m;
+ const L=42,R=8,T=12,B=24,Y=v=>T+(mx-v)/(mx-mn)*(H-T-B),X=i=>L+i/239*(W-L-R);
+ x.strokeStyle='#C9D2DD';x.lineWidth=1;x.fillStyle='#7A8794';
+ for(let i=0;i<=4;i++){const v=mn+(mx-mn)*i/4,y=Y(v);x.beginPath();x.moveTo(L,y);x.lineTo(W-R,y);x.stroke();x.fillText(v.toFixed(0),4,y+4)}
+ x.fillText('-20分',L,H-6);x.fillText('现在',W-34,H-6);
+ x.strokeStyle='#3B82F6';x.setLineDash([6,5]);x.beginPath();x.moveTo(L,Y(h.sp));x.lineTo(W-R,Y(h.sp));x.stroke();x.setLineDash([]);
+ x.strokeStyle='#F97316';x.lineWidth=2.5;x.lineJoin='round';x.beginPath();let started=false,last=null;
+ h.pts.forEach((v,i)=>{if(v==null){started=false;return}const px=X(i),py=Y(v);last=[px,py];
+  if(!started){x.moveTo(px,py);started=true}else x.lineTo(px,py)});x.stroke();
+ if(last){x.fillStyle='#F97316';x.beginPath();x.arc(last[0],last[1],4,0,7);x.fill()}}
+async function curve(){if(document.hidden)return;try{lastHist=await jget('/api/history');drawCurve()}catch(e){}}
+addEventListener('resize',drawCurve);
+const PDEF=[
+ ['setpoint','设定温度','℃','number',0.1],['alarmHi','报警上限','℃','number',0.1],['alarmLo','报警下限','℃','number',0.1],
+ ['brightness','屏幕亮度','%','range',1,10,100],['volume','音量','%','range',1,0,100],
+ ['soundOn','提示声音','','switch'],['alarmBeep','报警蜂鸣','','switch'],['timerEnable','定时模式','','switch'],
+ ['timerMin','定时停止','分钟（0=取消）','number',1,0,1439],['sleepMin','息屏时间','分钟（0=不息屏）','number',1,0,120]];
+const BAUD=[9600,19200,38400,57600,115200],PAR=['无校验','偶校验','奇校验'],FMT=['整数÷10','整数÷100','整数','浮点32','无符号÷10'],BO=['ABCD','CDAB','BADC','DCBA'];
+const EDEF=[
+ ['kp','比例 P','','number',0.01],['ki','积分 I','','number',0.001],['kd','微分 D','','number',1],
+ ['cycleSec','控制周期','秒','number',1,1,60],['outMax','输出上限','%','range',1,0,100],
+ ['spMin','设定下限','℃','number',1],['spMax','设定上限','℃','number',1],
+ ['sensorOffset','温度修正','℃','number',0.01],['filterK','滤波系数','0.05~1','number',0.01,0.05,1],
+ ['overTempCut','超温断电','','switch'],
+ ['slaveId','从站地址','','number',1,1,247],['slaveBaud','从站波特率','','select',BAUD],['slaveParity','从站校验','','select',PAR],
+ ['acqId','采集模块地址','','number',1,1,247],['acqBaud','采集波特率','','select',BAUD],['acqParity','采集校验','','select',PAR],
+ ['acqFunc','采集功能码','','select',[3,4]],['acqRegAddr','温度寄存器','','number',1,0,9999],
+ ['acqFormat','数据格式','','select',FMT],['acqByteOrder','字节序','','select',BO],
+ ['acqPollMs','轮询周期','ms','number',50,100,5000],['acqTimeoutMs','超时','ms','number',50,50,5000],['acqRetries','重试次数','','number',1,0,10],
+ ['ioId','IO模块地址','','number',1,1,247],['ioCoilAddr','加热线圈','','number',1,0,9999],
+ ['ioAlarmAddr','报警线圈','','number',1,0,9999],['ioFunc','IO写功能码','','select',[5,6,15]]];
+function field(def,prefix){const[k,label,unit,type,a,b,c]=def,id=prefix+'_'+k;
+ if(type=='switch')return `<div class="row"><span>${label}</span><span class="switch"><input id="${id}" type="checkbox" data-k="${k}"></span></div>`;
+ if(type=='select'){const opts=a.map((v,i)=>`<option value="${Array.isArray(PAR)&&a===PAR||a===FMT||a===BO?i:v}">${v}</option>`).join('');
+  return `<div class="row"><span>${label}</span><select id="${id}" data-k="${k}">${opts}</select></div>`}
+ if(type=='range')return `<div class="row"><span>${label}</span><span class="rangeWrap"><input id="${id}" data-k="${k}" type="range" min="${b}" max="${c}" step="${a}"><input id="${id}_n" type="number" min="${b}" max="${c}" step="${a}"></span></div>`;
+ return `<div class="row"><span>${label}${unit?' <span class="lbl">'+unit+'</span>':''}</span><input id="${id}" data-k="${k}" type="number" step="${a}" ${b!==undefined?'min="'+b+'"':''} ${c!==undefined?'max="'+c+'"':''} inputmode="decimal"></div>`}
+function build(el,def,prefix,dirtyId){el.innerHTML=def.map(d=>field(d,prefix)).join('');
+ el.querySelectorAll('input,select').forEach(e=>e.addEventListener('input',()=>{
+  if(e.type=='range'){const n=$(e.id+'_n');if(n)n.value=e.value}
+  if(e.id.endsWith('_n')){const r=$(e.id.slice(0,-2));if(r)r.value=e.value}
+  $(dirtyId).textContent='● 有未保存修改'}))}
+build($('params'),PDEF,'p','pDirty');build($('eng'),EDEF,'e','eDirty');
+function fill(def,prefix,obj){def.forEach(d=>{const e=$(prefix+'_'+d[0]);if(!e||obj[d[0]]===undefined)return;
+ if(e.type=='checkbox')e.checked=!!obj[d[0]];else e.value=obj[d[0]];
+ const n=$(prefix+'_'+d[0]+'_n');if(n)n.value=obj[d[0]]})}
+function collect(def,prefix){const o={};let bad='';
+ def.forEach(d=>{const e=$(prefix+'_'+d[0]);if(!e)return;
+  if(e.type=='checkbox'){o[d[0]]=e.checked?1:0;return}
+  const v=parseFloat(e.value);if(isNaN(v)){bad=d[1];return}
+  if(e.min!==''&&v<parseFloat(e.min))bad=d[1];
+  if(e.max!==''&&v>parseFloat(e.max))bad=d[1];
+  o[d[0]]=v});
+ if(bad)throw new Error(bad+' 超出范围');return o}
+async function loadParams(force){if(pLoaded&&!force&&$('pDirty').textContent)return;
+ try{fill(PDEF,'p',await jget('/api/params'));pLoaded=true;$('pDirty').textContent='';setAuth(authed)}catch(e){}}
+async function saveParams(){if(!authed)return msg('请先登录');let o;try{o=collect(PDEF,'p')}catch(e){return msg(e.message)}
+ if(o.alarmLo>=o.alarmHi)return msg('报警下限必须小于上限');
+ $('saveP').disabled=true;try{await jpost('/api/params',o);$('pDirty').textContent='';msg('参数已保存');status();loadParams(true)}catch(e){}finally{$('saveP').disabled=false}}
+async function toggleRun(){if(!authed)return msg('请先登录');
+ if(run&&!confirm('确定停止运行？加热输出将关闭。'))return;
+ try{await jpost('/api/params',{run:run?0:1});msg(run?'已停止':'已启动');status()}catch(e){}}
+async function loadEng(force){if(!authed)return;if(eLoaded&&!force&&$('eDirty').textContent)return;
+ try{fill(EDEF,'e',await jget('/api/eng'));eLoaded=true;$('eDirty').textContent='';setAuth(true)}catch(e){}}
+async function saveEng(){if(!authed)return msg('请先登录');let o;try{o=collect(EDEF,'e')}catch(e){return msg(e.message)}
+ if(o.spMin>=o.spMax)return msg('设定下限必须小于上限');
+ if(!confirm('保存工程参数？采集/IO 配置错误可能导致采不到温度或加热失控。'))return;
+ try{await jpost('/api/eng',o);$('eDirty').textContent='';msg('工程参数已保存');loadEng(true)}catch(e){}}
+async function autoTune(){if(!authed)return msg('请先登录');
+ if(!confirm('启动 PID 自整定？设备会主动升降温一段时间。'))return;
+ try{await jpost('/api/eng',{autoTune:1});msg('自整定已启动')}catch(e){}}
+async function login(){const b=$('loginBtn');b.disabled=true;
+ try{await jpost('/api/login',{password:$('pw').value});$('pw').value='';setAuth(true);msg('登录成功');loadParams(true)}
+ catch(e){msg('密码错误')}finally{b.disabled=false}}
+$('pw').addEventListener('keydown',e=>{if(e.key=='Enter')login()});
+async function logout(){try{await jpost('/api/logout',{})}catch(e){}setAuth(false);msg('已退出登录')}
+async function chpw(){if($('pw2').value.length<4)return msg('新密码至少 4 位');
+ try{await jpost('/api/password',{password:$('pw2').value});$('pw2').value='';msg('密码已修改')}catch(e){}}
+async function scan(){const b=$('scanBtn');b.disabled=true;b.textContent='扫描中…';
+ try{const r=await jget('/api/wifi/scan');
+  $('ssidSel').innerHTML=r.nets.length?r.nets.map(n=>`<option value="${n.ssid.replace(/"/g,'&quot;')}">${n.ssid} · ${n.rssi}dBm${n.open?' · 开放':''}</option>`).join(''):'<option value="">未扫到网络</option>';
+  if(r.nets.length)$('ssid').value=r.nets[0].ssid;msg('扫描完成，共 '+r.nets.length+' 个网络')}
+ catch(e){msg('扫描失败')}finally{b.disabled=false;b.textContent='扫描'}}
+$('ssidSel').onchange=e=>$('ssid').value=e.target.value;
+async function saveWifi(){if(!authed)return msg('请先登录');if(!$('ssid').value.trim())return msg('请输入 SSID');
+ try{await jpost('/api/wifi',{ssid:$('ssid').value.trim(),password:$('wpass').value});
+ msg('已保存，设备连接中；请在设备设置页查看新 IP',5000)}catch(e){}}
+function ota(){if(!authed)return msg('请先登录');const f=$('fw').files[0];if(!f)return msg('先选固件文件');
+ if(!confirm('上传并升级固件 '+f.name+'？升级后设备自动重启。'))return;
+ const fd=new FormData();fd.append('fw',f);const xhr=new XMLHttpRequest();
+ $('otaProg').hidden=false;$('otaBtn').disabled=true;
+ xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);
+  $('otaProg').value=p;$('otaText').textContent='上传中 '+p+'%'}};
+ xhr.onload=()=>{$('otaBtn').disabled=false;
+  $('otaText').textContent=xhr.status==200?'升级完成，设备重启中，请稍后刷新页面':'升级失败（'+xhr.status+'）';
+  msg($('otaText').textContent,5000)};
+ xhr.onerror=()=>{$('otaBtn').disabled=false;$('otaText').textContent='上传中断，请检查连接后重试'};
+ xhr.open('POST','/api/ota');xhr.send(fd)}
+(async()=>{await status();curve();loadParams(true);
+ try{setAuth((await jget('/api/session')).authed)}catch(e){}
+ setInterval(status,1000);setInterval(curve,5000)})();
+</script></body></html>

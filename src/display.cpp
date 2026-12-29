@@ -6,11 +6,17 @@
 #include "board.h"
 #include "params.h"
 // v23: QSPI 40 MHz (library default 60, vendor 80 corrupts).
-// Full-frame push reads the 307 KB canvas from PSRAM; at 60 MHz
-// under rapid-tap contention (audio + rotation copy + LVGL) the
-// panel DMA occasionally byte-shifted rows (yellow stripes).
-// 40 MHz = clean APB/2 divider with real margin; push ~15 ms.
-#define LCD_SPI_FREQ 40000000
+// r9: 20 MHz. Repo build (no WiFi) was clean at 40, but with WiFi
+// running the MSPI bus (flash cache + PSRAM canvas) is contended
+// and the QSPI DMA reading the 307 KB PSRAM canvas underruns:
+// panel clock keeps running, rows byte-shift (r7 misalignment,
+// r8 garble). waitDMA serialisation (r8) cannot fix an underrun
+// DURING the transfer. 20 MHz = APB/4, push ~31 ms, only on
+// change, with real DMA margin under WiFi load.
+#define LCD_SPI_FREQ 40000000 // r15: back to 40 MHz (r14 was 32). r14's
+ // chunked dirty-area push via internal-SRAM staging removed the
+ // 307 KB PSRAM canvas DMA read, so retry 40 MHz for comparison;
+ // if yellow stripes return, revert to 32 MHz.
 #include <LGFX_ES3C35P.hpp>
 #include <lvgl.h>
 
@@ -21,78 +27,110 @@
 // partial direct writes garble, and hardware rotation(1) remaps which axis
 // the rule applies to -- so the 480x320 landscape UI is rotated in software
 // into the 320x480 sprite instead of using MADCTL rotation.
+// r11: LVGL memory pool allocator (LV_MEM_POOL_ALLOC in lv_conf.h).
+// 384K pool lives in PSRAM; internal RAM fallback only if PSRAM fails.
+extern "C" void *lvglPoolAlloc(unsigned int size){
+  void *m = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if(!m) m = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  Serial.printf("lvgl pool: %u bytes at %p psram=%d\n", size, m,
+                (int)esp_ptr_external_ram(m));
+  return m;
+}
 static LGFX lcd;
-static LGFX_Sprite canvas(&lcd);
+// r14 chunked push: internal-SRAM staging sprite (max 320x60 portrait
+// rows = 38.4 KB), reused per chunk via setBuffer. No full-screen
+// PSRAM canvas and no 307 KB PSRAM DMA read any more (Espressif /
+// xiaozhi ES3C35P guidance: LVGL buffer in internal SRAM, DMA direct,
+// partial dirty-area transfer, small max transfer, x 4-aligned).
+static LGFX_Sprite staging(&lcd);
+static uint16_t *stageBuf = nullptr;
+static int stageRows = 60; // portrait rows per chunk (official 20..60)
 static lv_display_t *disp;
 static uint16_t *frame = nullptr; // LVGL logical landscape framebuffer
 static constexpr int W = 480, H = 320; // logical landscape
 
 static bool frameDirty = false;
+// r14 rounder: landscape dirty area -> portrait write window must
+// start at x multiple of 4 with width multiple of 4 (ST77922
+// column-pair rule, xiaozhi x-4-align). Portrait x = 319 - ly2 and
+// portrait width = landscape height, so align landscape y1 down to
+// a multiple of 4 and y2 up to 3 mod 4 BEFORE rendering; LVGL then
+// renders the expanded rows and flush strips (height multiple of 4
+// via get_max_row rounding) all land 4-aligned.
+static void rounderCb(lv_event_t *e){
+  lv_area_t *a = lv_event_get_invalidated_area(e);
+  if(!a) return;
+  a->y1 &= ~3;
+  a->y2 |= 3;
+  if(a->y1 < 0) a->y1 = 0;
+  if(a->y2 > H - 1) a->y2 = H - 1;
+}
 static void flushCb(lv_display_t *d, const lv_area_t *area, uint8_t *px){
-  // PARTIAL render mode: px holds only the dirty logical rect. Rotate just
-  // that rect into the portrait canvas backing store and mark dirty;
-  // displayTick() then pushes the WHOLE sprite once (official example
-  // path). v10 pushed partial panel windows instead and garbled on
-  // hardware (purple/pink colours + diagonal stripes): the ST77922
-  // window/stride/byte-order rules for setAddrWindow+writePixels do not
-  // match the sprite path, so partial window pushes are not used.
-  // v21 ghosting fix: pushSprite() DMA is asynchronous -- Bus_SPI
-  // writeBytes() returns while the last DMA chunk (up to 32KB) is
-  // still reading the canvas from PSRAM. Writing the next scroll
-  // frame into the canvas before that finishes makes the panel
-  // receive a mix of old/new positions (group-title text showed
-  // multiple offset copies on hardware; sim copies synchronously
-  // so it never reproduced). Wait for DMA before the first canvas
-  // write of each new frame; LVGL rendering into the band buffer
-  // before this point still overlaps the transfer.
-  if(!frameDirty) lcd.waitDMA();
+  // r14: rotate the dirty rect into the internal-SRAM staging sprite
+  // in chunks of <=60 portrait rows and push each chunk immediately
+  // (partial dirty-area transfer, sprite path -- NOT the v10 raw
+  // setAddrWindow+writePixels that garbled; library docs confirm
+  // even-x/even-width sprite pushes, rounder gives 4-aligned).
+  // waitDMA before rewriting staging: DMA must not read a buffer
+  // being refilled. Synchronous per chunk = queue depth 1, small
+  // max transfer, no PSRAM canvas DMA underrun.
+  lcd.waitDMA();
   const uint16_t *src = (const uint16_t*)px;
-  uint16_t *dst = (uint16_t*)canvas.getBuffer();
-  const int aw = area->x2 - area->x1 + 1;
-  // v12 tiled transpose: the naive loop wrote the PSRAM canvas with a
-  // 640-byte stride per pixel (cache-hostile). Transpose tiles in
-  // internal RAM first, then write each canvas column contiguously.
-  // v34: 48-row tiles (matches the LVGL partial band height) and paired
-  // 32-bit stores on the PSRAM side -- same mapping/byte order, bit-identical
-  // frame, about half the store instructions (copy phase 21 ms -> ~13 ms).
-  static uint16_t tile[48][32];
-  for(int ty = area->y1; ty <= area->y2; ty += 48){
-    const int th = min(48, (int)area->y2 - ty + 1);
-    for(int tx = area->x1; tx <= area->x2; tx += 32){
-      const int tw = min(32, (int)area->x2 - tx + 1);
-      for(int dy = 0; dy < th; dy++){
-        const uint16_t *row = src + (ty + dy - area->y1) * aw + (tx - area->x1);
-        uint16_t *t = tile[dy];
-        for(int dx = 0; dx < tw; dx++)
-          t[dx] = __builtin_bswap16(row[dx]); // LE -> panel BE
-      }
-      for(int dx = 0; dx < tw; dx++){
-        uint16_t *col = dst + (H - 1 - (ty + th - 1)) + (tx + dx) * H;
-        int dy = 0;
-        if(((uintptr_t)col & 2u) && dy < th) col[dy++] = tile[th - 1][dx]; // 4-byte align
-        for(; dy + 1 < th; dy += 2){
-          uint32_t v = (uint32_t)tile[th - 1 - dy][dx] |
-                       ((uint32_t)tile[th - 2 - dy][dx] << 16);
-          *(uint32_t*)(col + dy) = v; // col+dy is 4-byte aligned here
-        }
-        if(dy < th) col[dy] = tile[th - 1 - dy][dx];
+  const int aw = area->x2 - area->x1 + 1;      // landscape width = portrait height
+  const int pw = area->y2 - area->y1 + 1;      // landscape height = portrait width
+  const int portX = (H - 1) - area->y2;        // 4-aligned by rounder
+  static bool warnedAlign = false;
+  if((portX & 3) || (pw & 3)){
+    if(!warnedAlign){ warnedAlign = true;
+      Serial.printf("display: WARN flush not 4-aligned portX=%d pw=%d y=%d..%d\n",
+                    portX, pw, (int)area->y1, (int)area->y2); }
+  }
+  for(int cx1 = area->x1; cx1 <= area->x2; cx1 += stageRows){
+    const int ch = min(stageRows, (int)area->x2 - cx1 + 1);
+    staging.setBuffer(stageBuf, pw, ch, 16);
+    for(int row = 0; row < ch; row++){
+      const int lx = cx1 + row;
+      uint16_t *dst = stageBuf + row * pw;
+      for(int col = 0; col < pw; col++){
+        const int ly = area->y2 - col;
+        dst[col] = __builtin_bswap16(src[(ly - area->y1) * aw + (lx - area->x1)]);
       }
     }
+    staging.pushSprite(&lcd, portX, cx1);
+    lcd.waitDMA(); // staging reuse + render/DMA stagger
   }
-  frameDirty = true;
+  frameDirty = false;
   lv_display_flush_ready(d);
 }
 void displayTick(){
-  // Official-example rule: push one frame only when something changed,
-  // idle loops never touch the panel. Multiple LVGL flushes within one
-  // lv_timer_handler() pass coalesce into a single full push here.
-  if(!frameDirty) return;
-  if(audioClickActive()) return; // v34: defer the push until the click sound ends (no QSPI DMA overlap -> no yellow stripes)
-  frameDirty = false;
-  canvas.pushSprite(0, 0);
+  // r14: flushCb pushes dirty chunks immediately; nothing deferred.
+  // Kept for call-site compatibility (setup first-frame loop).
 }
-bool displayBusy(){ return frameDirty || lcd.dmaBusy(); }
+bool displayRenderBlockedByClick(){
+  // r14 strict click/display stagger froze rendering for the whole
+  // 75 ms click (+45 ms amp pre-roll on first tap) -- every tap-opened
+  // popup felt slow. r16: cap the freeze at 30 ms. The QSPI DMA now
+  // reads the internal-SRAM staging buffer (r14), not the PSRAM
+  // canvas, so render/audio overlap no longer starves it the way
+  // r12's PSRAM-canvas push did; if yellow stripes return on
+  // hardware, raise this back toward the full click length.
+  static uint32_t since = 0;
+  if(!audioClickActive()){ since = 0; return false; }
+  if(!since) since = millis();
+  return millis() - since < 30;
+}
+bool displayBusy(){ return frameDirty || lcd.dmaBusy(); } // frameDirty kept for setup loop
 bool displayDmaBusy(){ return lcd.dmaBusy(); }
+void displayWaitDmaIdle(){
+  // r14: main loop calls this before lv_timer_handler() so LVGL
+  // rendering (object/style access in the PSRAM pool, r11) never
+  // overlaps the QSPI DMA reading the PSRAM canvas. flushCb already
+  // waited before canvas WRITES, but the render phase before it
+  // still contended for MSPI/PSRAM during the transfer -- DMA
+  // underrun rows on page switches. Cost: touch/render pacing waits
+  // out one push (~19 ms at 32 MHz), i.e. a natural frame cap.
+  if(lcd.dmaBusy()) lcd.waitDMA();
+}
 static bool screenAsleep=false, swallowTouch=false;
 static void touchCb(lv_indev_t *, lv_indev_data_t *data){
   int32_t tx=0, ty=0;
@@ -109,8 +147,8 @@ static void touchCb(lv_indev_t *, lv_indev_data_t *data){
   }
   if(touched){
     // inverse of flush rotation: lx = ty, ly = 319 - tx
-    data->point.x = ty;
-    data->point.y = (H - 1) - tx;
+    data->point.x = constrain((int)ty, 0, W - 1); // raw coords can overshoot at the edges
+    data->point.y = constrain((H - 1) - (int)tx, 0, H - 1);
     data->state = LV_INDEV_STATE_PRESSED;
   }else data->state = LV_INDEV_STATE_RELEASED;
 }
@@ -152,16 +190,28 @@ void displayInit(){
   lcd.setBrightness(0);
   lcd.init();
   lcd.setRotation(0); // native portrait, as in the official example
-  canvas.setPsram(true);
-  canvas.setColorDepth(16);
-  if(!canvas.createSprite(lcd.width(), lcd.height())){
-    Serial.println("FATAL: canvas sprite alloc failed - PSRAM (qio_opi) enabled?");
-    delay(1000); ESP.restart();
+  // r14: internal-SRAM staging sprite buffer, 320x60 portrait rows
+  // max (38.4 KB). Fall back to 20 rows internal, then PSRAM staging
+  // (still chunked) only if internal SRAM is exhausted by WiFi.
+  staging.setColorDepth(16);
+  stageBuf = (uint16_t*)heap_caps_malloc((size_t)320 * 60 * sizeof(uint16_t),
+                                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if(!stageBuf){
+    stageRows = 20;
+    stageBuf = (uint16_t*)heap_caps_malloc((size_t)320 * 20 * sizeof(uint16_t),
+                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   }
-  // Clear canvas to the UI background (not black) and push it while
-  // still dark, so even the pre-UI frame matches the home page.
-  canvas.fillScreen(canvas.color565(0xE4, 0xE8, 0xEE));
-  canvas.pushSprite(0, 0);
+  if(!stageBuf){
+    stageRows = 60;
+    stageBuf = (uint16_t*)heap_caps_malloc((size_t)320 * 60 * sizeof(uint16_t),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
+  if(!stageBuf){ Serial.println("FATAL: staging buffer alloc failed"); delay(1000); ESP.restart(); }
+  Serial.printf("display: staging=%p internal=%d rows=%d\n", stageBuf,
+                (int)esp_ptr_internal(stageBuf), stageRows);
+  // Clear panel to UI background while still dark (even-aligned
+  // full fill is library-safe), so pre-UI frame matches home page.
+  lcd.fillScreen(lcd.color565(0xE4, 0xE8, 0xEE));
   lcd.waitDMA();
   Serial.printf("LCD %dx%d up, touch %s\n", lcd.width(), lcd.height(),
                 lcd.touch() ? "configured" : "missing");
@@ -178,12 +228,26 @@ void displayInit(){
   // internal SRAM for WiFi/HTTP; falls back to internal RAM if the PSRAM
   // allocation fails.
   const size_t bandBytes = (size_t)W * 48 * sizeof(uint16_t);
-  uint16_t *drawBuf = (uint16_t*)heap_caps_malloc(bandBytes, MALLOC_CAP_SPIRAM);
-  if(!drawBuf) drawBuf = (uint16_t*)heap_caps_malloc(bandBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  // r12 fluency: band buffer back in INTERNAL RAM. LVGL renders into
+  // it and flushCb rotates out of it every frame; in PSRAM both paths
+  // paid MSPI latency on top of the PSRAM canvas + DMA read (triple
+  // PSRAM traffic per frame). This was unsafe in r10 only because the
+  // old 144K static LVGL pool also ate internal RAM and starved WiFi;
+  // since r11 the pool lives in PSRAM, so internal RAM has room.
+  // Guard: only take internal RAM if >200K stays free for WiFi/HTTP/
+  // audio, else fall back to PSRAM (still correct, just slower).
+  uint16_t *drawBuf = nullptr;
+  if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > bandBytes + 200*1024)
+    drawBuf = (uint16_t*)heap_caps_malloc(bandBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if(!drawBuf) drawBuf = (uint16_t*)heap_caps_malloc(bandBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  Serial.printf("display: band=%p internal=%d heap=%u psram=%u\n", drawBuf,
+    (int)esp_ptr_internal(drawBuf), (unsigned)esp_get_free_heap_size(),
+    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   if(!drawBuf){ Serial.println("FATAL: LVGL band buffer alloc failed"); delay(1000); ESP.restart(); }
   frame = drawBuf;
   disp = lv_display_create(W, H);
   lv_display_set_flush_cb(disp, flushCb);
+  lv_display_add_event_cb(disp, rounderCb, LV_EVENT_INVALIDATE_AREA, nullptr); // r14 x-4-align
   lv_display_set_buffers(disp, frame, nullptr, (uint32_t)bandBytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);

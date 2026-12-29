@@ -3,6 +3,8 @@
 #include "state.h"
 #include "display.h"
 #include "audio.h"
+#include "net.h"
+#include "program.h"
 #include "version.h"
 #include <lvgl.h>
 
@@ -60,13 +62,15 @@ static constexpr int R_CARD=20, R_BTN=14; // capsule radius = height/2
 //   T_FAST   120 ms  exits, tap feedback
 //   T_NORMAL 200 ms  highlight changes, dialog enter, bars
 //   T_SLOW   320 ms  nav indicator slide
-static constexpr uint32_t T_FAST=120, T_NORMAL=200, T_SLOW=320;
+static constexpr uint32_t T_FAST=90, T_NORMAL=150, T_SLOW=220; // r12: snappier (was 120/200/320); every anim frame is a full-canvas push
 
-static lv_obj_t *pages[5],*navBtns[5];
+static lv_obj_t *pages[6],*navBtns[5];
+static const int NAV_PAGES[5]={0,1,3,4,5}; // r4: five-page nav; 程序页(2) only via the home entry
 static lv_obj_t* navInd=nullptr; // v34 sliding active-tab indicator
 static lv_obj_t *lblPv,*lblSp,*lblDelta,*barProg,*lblOut,*barOut,*lblHeat,*lblStatus,*faultBanner,*lblFault;
 static lv_obj_t *heatDot=nullptr; // v34 heater-element status dot on the PV card header
 static lv_obj_t *lblHomeTimer=nullptr; // v34 stop-timer remaining on the home header
+static lv_obj_t *lblHomeProg=nullptr; // r4 program entry on the home header (switch on only)
 static lv_obj_t *chart; static lv_chart_series_t *serPv,*serSp;
 static lv_obj_t *lblYAxis[5]={nullptr};
 static lv_obj_t *paramSc=nullptr,*commSc=nullptr;
@@ -74,6 +78,14 @@ static lv_obj_t *lblAlarmDetail;
 static lv_obj_t *alarmModal=nullptr,*lblAlarmModalTitle=nullptr,*lblAlarmModalBody=nullptr;
 static lv_obj_t* alarmBox=nullptr; // v34: dialog box for in/out animation
 static char curFaultMsg[96]="", ackedFaultMsg[96]="";
+// r13: ack suppression by fault SET, not by title string. The modal
+// title shows only the highest-priority fault, so keying the ack on
+// the title meant a priority flip (采集离线<->IO离线 with both
+// modules unplugged) looked like a brand-new fault and re-popped
+// after every 确认. Now: ack remembers which faults were present;
+// only a fault bit that was NOT in the acked set re-pops/beeps.
+// Bits: 1=sensor/acquisition, 2=IO, 4=alarmHi, 8=alarmLo.
+static uint8_t curFaultMask=0, ackedFaultMask=0;
 static bool alarmModalShown=false;
 static lv_obj_t *engConfirm=nullptr,*lblCommTitle=nullptr;
 static lv_obj_t* engBox=nullptr; // v34: dialog box for in/out animation
@@ -85,11 +97,15 @@ static int32_t listVisibleContentH(lv_obj_t*sc);
 static int curPage=0; static bool chartForce=false;
 static float pvShown=NAN;
 int32_t* g_scaleTmp=nullptr;
-uint8_t g_autoTuneTmp=0,g_overCutTmp=1,g_formatTmp=0;
+uint8_t g_autoTuneTmp=0,g_overCutTmp=1,g_formatTmp=0,g_coolingTmp=0;
 uint8_t g_timerEnTmp=0; // v34 timer mode switch tmp (关/开)
+uint8_t* g_ioFuncTmpPtr=nullptr; // r5 ioFunc choice tmp (0=FC5 1=FC6 2=FC15)
+uint8_t g_progEnTmp=0; // r4 program master switch tmp (关/开)
+uint8_t g_wifiEnTmp=1; // r17 WiFi master switch tmp (关/开), default on
 uint8_t g_soundTmp=1,g_alarmBeepTmp=1; // v18 bool params via stepper map
 int32_t g_slaveBaudTmp=0,g_acqBaudTmp=0,g_brightTmp=80;
 static lv_obj_t *lblAlarmState=nullptr;
+static lv_obj_t *lblWifiState=nullptr,*lblWifiIp=nullptr,*lblWifiAp=nullptr,*lblWifiProv=nullptr; // v1.34 WiFi rows; r17 provisioning action label
 char* g_alarmHist=nullptr;
 
 static lv_obj_t* colFlex(lv_obj_t*p,int pad,int gap){
@@ -114,7 +130,7 @@ static void cardVisual(lv_obj_t*c){
   // covered the shadow tail, so it still looked clipped on hardware.
   // 8px reach now fits every gap/padding with >=4px clear (see audit
   // in buildHome). Smaller blur is also cheaper to redraw.
-  lv_obj_set_style_shadow_width(c,6,0);
+  lv_obj_set_style_shadow_width(c,4,0); // r12: blur 6->4, shadow redraw is the priciest software-draw op
   lv_obj_set_style_shadow_opa(c,LV_OPA_70,0);
   lv_obj_set_style_shadow_ofs_x(c,2,0);
   lv_obj_set_style_shadow_ofs_y(c,2,0);
@@ -142,7 +158,7 @@ static void raisedBtn(lv_obj_t*b,lv_color_t bg,lv_color_t pressedBg,lv_color_t b
   lv_obj_set_style_border_color(b,border,0);
   lv_obj_set_style_border_width(b,1,0);
   lv_obj_set_style_shadow_color(b,SHADOW,0);
-  lv_obj_set_style_shadow_width(b,5,0); // v16: reach 5+2=7 < 8px keypad gap
+  lv_obj_set_style_shadow_width(b,3,0); // r12: blur 5->3 (reach 5 < 8px keypad gap)
   lv_obj_set_style_shadow_opa(b,LV_OPA_70,0);
   lv_obj_set_style_shadow_ofs_x(b,2,0);
   lv_obj_set_style_shadow_ofs_y(b,2,0);
@@ -173,11 +189,13 @@ static lv_obj_t* label(lv_obj_t*parent,const char*t,const lv_font_t*f,lv_color_t
 static void animSlideY(void*var,int32_t v){ lv_obj_set_style_translate_y((lv_obj_t*)var,v,0); }
 static void animSetX(void*var,int32_t v){ lv_obj_set_x((lv_obj_t*)var,v); } // nav indicator slide
 static void animIn(lv_obj_t*box){
+  // r16: 150ms slide + full-screen scrim alpha blend per frame made
+  // every popup feel slow; 70ms / 8px keeps the motion, halves latency
   lv_anim_del(box,animSlideY);
-  lv_obj_set_style_translate_y(box,18,0);
+  lv_obj_set_style_translate_y(box,8,0);
   lv_anim_t a; lv_anim_init(&a);
   lv_anim_set_var(&a,box); lv_anim_set_exec_cb(&a,animSlideY);
-  lv_anim_set_values(&a,18,0); lv_anim_set_duration(&a,T_NORMAL);
+  lv_anim_set_values(&a,8,0); lv_anim_set_duration(&a,70);
   lv_anim_set_path_cb(&a,lv_anim_path_overshoot); // v34 subtle pop-in bounce
   lv_anim_start(&a);
 }
@@ -185,7 +203,7 @@ static void animOutHide(lv_obj_t*box){ // on completion hides box's full-screen 
   lv_anim_del(box,animSlideY);
   lv_anim_t a; lv_anim_init(&a);
   lv_anim_set_var(&a,box); lv_anim_set_exec_cb(&a,animSlideY);
-  lv_anim_set_values(&a,0,18); lv_anim_set_duration(&a,T_FAST);
+  lv_anim_set_values(&a,0,8); lv_anim_set_duration(&a,60);
   lv_anim_set_path_cb(&a,lv_anim_path_ease_in);
   lv_anim_set_completed_cb(&a,[](lv_anim_t*an){
     lv_obj_t*box=(lv_obj_t*)an->var;
@@ -199,7 +217,7 @@ static void animOutHide(lv_obj_t*box){ // on completion hides box's full-screen 
 // v14: fault warning pill resident in every page title bar (right side),
 // so an offline module is visible on any page even after the alarm
 // modal is acknowledged; hidden automatically when the fault clears.
-static lv_obj_t *warnPills[5]={nullptr}; static lv_obj_t *warnLbls[5]={nullptr};
+static lv_obj_t *warnPills[6]={nullptr}; static lv_obj_t *warnLbls[6]={nullptr};
 static lv_obj_t* makeWarnPill(lv_obj_t*hdr,int idx){
   lv_obj_set_style_pad_column(hdr,8,0);
   lv_obj_t*spacer=lv_obj_create(hdr); // pushes pill to the right side
@@ -239,45 +257,62 @@ static lv_obj_t* pageHeader(lv_obj_t*pg,const char*title,lv_obj_t**titleOut){
 }
 static void showPage(int i){
   curPage=i; if(i==1) chartForce=true;
-  for(int k=0;k<5;k++){
+  for(int k=0;k<6;k++){
     // v12: no fade-in. Animating container opacity makes LVGL render the
     // whole page into a layer every frame -- the single most expensive
     // thing on this panel. Instant switch feels faster and is faster.
     if(k==i) lv_obj_clear_flag(pages[k],LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(pages[k],LV_OBJ_FLAG_HIDDEN);
-    // v34: touch only the two buttons whose color changes; their bg/text color
+  }
+  int navIdx=-1;
+  for(int k=0;k<5;k++){
+    if(NAV_PAGES[k]==i) navIdx=k;
+    // v34: touch only the buttons whose color changes; their bg/text color
     // has a T_NORMAL ease transition (set in uiInit) so the highlight glides.
-    lv_color_t bgW=k==i?PRIMARY:ROW_PRESSED;
+    lv_color_t bgW=NAV_PAGES[k]==i?PRIMARY:ROW_PRESSED;
     if(!lv_color_eq(lv_obj_get_style_bg_color(navBtns[k],LV_PART_MAIN),bgW)) lv_obj_set_style_bg_color(navBtns[k],bgW,0);
     lv_obj_t*nl=lv_obj_get_child(navBtns[k],0);
-    lv_color_t txW=k==i?WHITE:DIM;
+    lv_color_t txW=NAV_PAGES[k]==i?WHITE:DIM;
     if(!lv_color_eq(lv_obj_get_style_text_color(nl,LV_PART_MAIN),txW)) lv_obj_set_style_text_color(nl,txW,0);
   }
-  // v34 nav indicator: white pill slides to the selected tab (nav area only,
-  // geometry: inner width 480-2*14=452, 5 grow buttons, pad_column 8 -> button
-  // width 84, centres at content x = 42+92*k; pill 24x4 at y=31 inside the button)
+  // v34 nav indicator: white pill slides to the selected tab.
+  // r6: derive the target from the selected button's actual geometry.
+  // The old hard-coded 44+92*k was in screen coordinates, but a floating
+  // child's set_x is relative to the nav content box (pad_left=14), so
+  // the pill sat 14px right of centre. get_x/set_x share one coordinate
+  // system, so centring on the button is exact regardless of pads.
+  // r4: hidden on the program page (no nav tab owns it).
   if(navInd){
-    int tx=30+92*i;
-    lv_anim_del(navInd,animSetX);
-    if(lv_obj_get_x(navInd)!=tx){
-      lv_anim_t a; lv_anim_init(&a);
-      lv_anim_set_var(&a,navInd); lv_anim_set_exec_cb(&a,animSetX);
-      lv_anim_set_values(&a,lv_obj_get_x(navInd),tx);
-      lv_anim_set_duration(&a,T_SLOW);
-      lv_anim_set_path_cb(&a,lv_anim_path_ease_out);
-      lv_anim_start(&a);
+    if(navIdx<0) lv_obj_add_flag(navInd,LV_OBJ_FLAG_HIDDEN);
+    else{
+      lv_obj_clear_flag(navInd,LV_OBJ_FLAG_HIDDEN);
+      lv_obj_update_layout(navBtns[navIdx]);
+      int tx=lv_obj_get_x(navBtns[navIdx])
+            +(lv_obj_get_width(navBtns[navIdx])-lv_obj_get_width(navInd))/2;
+      lv_obj_set_y(navInd,lv_obj_get_y(navBtns[navIdx])
+            +lv_obj_get_height(navBtns[navIdx])-lv_obj_get_height(navInd)-5);
+      lv_anim_del(navInd,animSetX);
+      if(lv_obj_get_x(navInd)!=tx){
+        lv_anim_t a; lv_anim_init(&a);
+        lv_anim_set_var(&a,navInd); lv_anim_set_exec_cb(&a,animSetX);
+        lv_anim_set_values(&a,lv_obj_get_x(navInd),tx);
+        lv_anim_set_duration(&a,T_SLOW);
+        lv_anim_set_path_cb(&a,lv_anim_path_ease_out);
+        lv_anim_start(&a);
+      }
     }
   }
   // v28: entering params/comm re-applies the scroll mode (params in
   // end-user mode is STATIC -- forced to top, not scrollable) and
   // logs content/viewport/offset so hardware reports are diagnosable.
-  if(i==2&&paramSc){ applyListScrollMode(paramSc); logListState("show",paramSc); }
-  if(i==4&&commSc){ applyListScrollMode(commSc); logListState("show",commSc); }
+  if(i==3&&paramSc){ applyListScrollMode(paramSc); logListState("show",paramSc); }
+  if(i==5&&commSc){ applyListScrollMode(commSc); logListState("show",commSc); }
 }
 struct Stepper{ float*fp; int32_t*ip; uint16_t*up; uint8_t*bp; float step,lo,hi; lv_obj_t*lbl; const char*fmt; float lastShown=1e30f; const char* const*map=nullptr;
   // v34 dynamic limits: before editing, lo/hi are refreshed from *loRef+loOfs / *hiRef+hiOfs
   float*loRef=nullptr,*hiRef=nullptr; float loOfs=0,hiOfs=0; };
-static Stepper steppers[48]; static int nSteppers=0; // v34: 36 rows exist; 48 leaves headroom (was 64)
+static constexpr int MAX_STEPPERS=64;
+static Stepper steppers[MAX_STEPPERS]; static int nSteppers=0; // r5: one capacity constant (namePool used %64 against 48 slots)
 static void stepperRefresh(Stepper*s){
   float v=s->fp?*s->fp:s->ip?(float)*s->ip:s->up?(float)*s->up:(float)*s->bp;
   if(v==s->lastShown) return; // uiTick refreshes all rows at 4 Hz; skip no-ops
@@ -308,8 +343,10 @@ static void stepperBtn(lv_event_t*e){
 }
 
 static void openChoice(Stepper*sp,const char*title); // v34 option picker
+static void (*g_editConfirmHook)()=nullptr; // program seg editor save hook
 static void closeChoice();
 static lv_obj_t* editOverlay=nullptr; static Stepper* editTarget=nullptr;
+static lv_obj_t* editDotBtn=nullptr; static lv_obj_t* editMinusBtn=nullptr; // r16 reused keypad
 static lv_obj_t* editValLbl=nullptr; static lv_obj_t* editHintLbl=nullptr;
 static char editBuf[24]=""; static bool editFresh=false;
 static float stepperVal(Stepper*sp){return sp->fp?*sp->fp:sp->ip?(float)*sp->ip:sp->up?(float)*sp->up:(float)*sp->bp;}
@@ -317,6 +354,13 @@ static int decimalsOf(const char*fmt){const char*d=strchr(fmt,'.');return d?atoi
 static void keyCb(lv_event_t*e){
   audioClick();
   const char*k=(const char*)lv_event_get_user_data(e);
+  // r5: fresh prefilled value + first key '-'/'.' must start a new
+  // number ("-"/"0."), not append to the old value (60 -> 605).
+  if(editFresh && !strcmp(k,"-")){ strcpy(editBuf,"-"); editFresh=false;
+    lv_label_set_text(editValLbl,editBuf); return; }
+  if(editFresh && !strcmp(k,".") && decimalsOf(editTarget->fmt)>0){
+    strcpy(editBuf,"0."); editFresh=false;
+    lv_label_set_text(editValLbl,editBuf); return; }
   if(editFresh && !(k[0]>='0'&&k[0]<='9')) editFresh=false;
   size_t n=strlen(editBuf);
   if(!strcmp(k,"C")){ editBuf[0]=0; }
@@ -336,8 +380,9 @@ static void keyCb(lv_event_t*e){
   }
   lv_label_set_text(editValLbl,editBuf[0]?editBuf:"0");
 }
-static void closeEditor(){
-  if(!editOverlay) return;
+static void closeEditor(bool clearHook=true){
+  if(clearHook) g_editConfirmHook=nullptr; // cancelled keypad must not leave a hook for the next editor
+  if(!editOverlay || lv_obj_has_flag(editOverlay,LV_OBJ_FLAG_HIDDEN)) return; // r16: already hidden, no full redraw
   // v29: delete ASYNC + invalidate the WHOLE screen. closeEditor runs
   // inside the cancel/confirm button's CLICKED event; deleting the
   // overlay synchronously mid-event (and relying on LVGL to invalidate
@@ -348,7 +393,11 @@ static void closeEditor(){
   // whole-screen invalidate guarantees every row incl. the top group
   // band is redrawn into the persistent canvas, whatever dirty-area
   // merging decided.
-  lv_obj_delete_async(editOverlay); editOverlay=nullptr;
+  // r16: keypad is pre-created and reused; hide instead of delete
+  // (recreating ~30 objects/styles in the PSRAM pool on every open
+  // was a visible chunk of the popup latency). Full invalidate
+  // kept from v29 so the underlying list redraws completely.
+  lv_obj_add_flag(editOverlay,LV_OBJ_FLAG_HIDDEN);
   lv_obj_invalidate(lv_screen_active());
 }
 static void confirmEditor(lv_event_t*){
@@ -367,6 +416,7 @@ static void confirmEditor(lv_event_t*){
   else if(sp->up)*sp->up=(uint16_t)lroundf(v);
   else *sp->bp=(uint8_t)lroundf(v);
   paramsValidate(); // clamp setpoint etc. right away (e.g. setpoint range edits)
+  if(g_editConfirmHook){ g_editConfirmHook(); g_editConfirmHook=nullptr; }
   stepperRefresh(sp);
   paramsSave(); // debounced NVS save; Modbus map reads P directly
   audioConfirm(); // setting saved (also previews new volume)
@@ -382,16 +432,8 @@ static lv_obj_t* keyBtn(lv_obj_t*grid,const char*txt,int col,int row,int cspan,l
   lv_obj_add_event_cb(b,cb,LV_EVENT_CLICKED,(void*)ud);
   return b;
 }
-static void openEditor(Stepper*sp,const char*name){
-  editTarget=sp;
-  if(sp->loRef) sp->lo=*sp->loRef+sp->loOfs; // v34 dynamic limits (setpoint range)
-  if(sp->hiRef) sp->hi=*sp->hiRef+sp->hiOfs;
-  snprintf(editBuf,sizeof editBuf,sp->fmt,stepperVal(sp));
-  { char*dot=strchr(editBuf,'.'); if(dot){ char*e=editBuf+strlen(editBuf)-1;
-      while(e>dot && *e=='0') *e--=0; if(e==dot) *e=0; } }
-  editFresh=true; // first digit typed replaces the prefilled current value
-  closeEditor();
-  closeChoice(); // never stack overlays
+static void buildEditorOnce(){
+  if(editOverlay) return;
   editOverlay=lv_obj_create(lv_layer_top());
   lv_obj_set_size(editOverlay,lv_pct(100),lv_pct(100));
   lv_obj_set_style_bg_color(editOverlay,BG,0);
@@ -399,7 +441,6 @@ static void openEditor(Stepper*sp,const char*name){
   lv_obj_clear_flag(editOverlay,LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(editOverlay,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
   colFlex(editOverlay,PAGE_PAD,PAGE_GAP);
-  // sunken input box: name + range/current hint + big value
   lv_obj_t*box=lv_obj_create(editOverlay);
   lv_obj_set_width(box,lv_pct(100)); lv_obj_set_height(box,64);
   lv_obj_set_style_bg_color(box,SUNKEN,0);
@@ -407,14 +448,11 @@ static void openEditor(Stepper*sp,const char*name){
   lv_obj_set_style_border_color(box,WHITE,0);
   lv_obj_set_style_border_width(box,1,0);
   lv_obj_set_style_shadow_color(box,SHADOW,0);
-  lv_obj_set_style_shadow_width(box,10,0);
+  lv_obj_set_style_shadow_width(box,6,0);
   lv_obj_set_style_shadow_ofs_x(box,-4,0); lv_obj_set_style_shadow_ofs_y(box,-4,0);
   colFlex(box,CARD_PAD,2); lv_obj_clear_flag(box,LV_OBJ_FLAG_SCROLLABLE);
-  char hint[96];
-  snprintf(hint,sizeof hint,"%s · 范围 %.4g~%.4g",name,sp->lo,sp->hi);
-  editHintLbl=label(box,hint,&font_cn_14,DIM);
-  editValLbl=label(box,editBuf,&font_num_28,TXT);
-  // 4-column keypad grid
+  editHintLbl=label(box,"",&font_cn_14,DIM);
+  editValLbl=label(box,"0",&font_num_28,TXT);
   static const int32_t cols[]={LV_GRID_FR(1),LV_GRID_FR(1),LV_GRID_FR(1),LV_GRID_FR(1),LV_GRID_TEMPLATE_LAST};
   static const int32_t rows[]={LV_GRID_FR(1),LV_GRID_FR(1),LV_GRID_FR(1),LV_GRID_FR(1),LV_GRID_TEMPLATE_LAST};
   lv_obj_t*grid=lv_obj_create(editOverlay);
@@ -424,23 +462,41 @@ static void openEditor(Stepper*sp,const char*name){
   lv_obj_set_style_bg_opa(grid,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(grid,0,0);
   lv_obj_set_style_pad_all(grid,0,0); lv_obj_clear_flag(grid,LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(grid,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-  bool isInt=decimalsOf(sp->fmt)==0, allowNeg=sp->lo<0;
   const char*keys[3][4]={{"1","2","3","C"},{"4","5","6","-"},{"7","8","9","."}};
   for(int r=0;r<3;r++)for(int c=0;c<4;c++){
-    const char*k=keys[r][c];
-    if((!strcmp(k,".")&&isInt)||(!strcmp(k,"-")&&!allowNeg)){
-      lv_obj_t*ph=lv_obj_create(grid); // hidden for integer / unsigned params
-      lv_obj_set_grid_cell(ph,LV_GRID_ALIGN_STRETCH,c,1,LV_GRID_ALIGN_STRETCH,r,1);
-      lv_obj_set_style_bg_opa(ph,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(ph,0,0);
-      continue;
-    }
-    keyBtn(grid,k,c,r,1,CARD,TXT,keyCb,k);
+    lv_obj_t*b=keyBtn(grid,keys[r][c],c,r,1,CARD,TXT,keyCb,keys[r][c]);
+    if(!strcmp(keys[r][c],".")) editDotBtn=b;
+    if(!strcmp(keys[r][c],"-")) editMinusBtn=b;
   }
   keyBtn(grid,"取消",0,3,1,CARD,DIM,[](lv_event_t*){closeEditor();},nullptr);
   keyBtn(grid,"0",1,3,1,CARD,TXT,keyCb,"0");
   keyBtn(grid,"确定",2,3,2,PRIMARY,WHITE,confirmEditor,nullptr);
+  lv_obj_add_flag(editOverlay,LV_OBJ_FLAG_HIDDEN);
 }
-static void addActionRow(lv_obj_t*parent,const char*name,lv_event_cb_t cb){
+static void openEditor(Stepper*sp,const char*name){
+  editTarget=sp;
+  if(sp->loRef) sp->lo=*sp->loRef+sp->loOfs;
+  if(sp->hiRef) sp->hi=*sp->hiRef+sp->hiOfs;
+  snprintf(editBuf,sizeof editBuf,sp->fmt,stepperVal(sp));
+  { char*dot=strchr(editBuf,'.'); if(dot){ char*e=editBuf+strlen(editBuf)-1;
+      while(e>dot && *e=='0') *e--=0; if(e==dot) *e=0; } }
+  editFresh=true;
+  closeChoice();
+  buildEditorOnce();
+  char hint[96];
+  snprintf(hint,sizeof hint,"%s · 范围 %.4g~%.4g",name,sp->lo,sp->hi);
+  lv_label_set_text(editHintLbl,hint);
+  lv_obj_set_style_text_color(editHintLbl,DIM,0); // clear prior error red
+  lv_label_set_text(editValLbl,editBuf);
+  bool isInt=decimalsOf(sp->fmt)==0, allowNeg=sp->lo<0;
+  if(isInt) lv_obj_add_flag(editDotBtn,LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_clear_flag(editDotBtn,LV_OBJ_FLAG_HIDDEN);
+  if(allowNeg) lv_obj_clear_flag(editMinusBtn,LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_add_flag(editMinusBtn,LV_OBJ_FLAG_HIDDEN);
+  lv_obj_clear_flag(editOverlay,LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(editOverlay);
+}
+static lv_obj_t* addActionRow(lv_obj_t*parent,const char*name,lv_event_cb_t cb,lv_color_t col=TXT){ // r17: was hardcoded RED, so WiFi配网 looked like an alarm; returns label for dynamic text
   lv_obj_t*row=lv_btn_create(parent);
   lv_obj_set_width(row,lv_pct(100)); lv_obj_set_height(row,48);
   lv_obj_set_style_bg_opa(row,LV_OPA_TRANSP,0);
@@ -454,8 +510,9 @@ static void addActionRow(lv_obj_t*parent,const char*name,lv_event_cb_t cb){
   lv_obj_set_style_transform_height(row,0,LV_STATE_PRESSED);
   lv_obj_clear_flag(row,LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_scroll_on_focus(row,false); // v31 official snap example
-  lv_obj_t*nm=label(row,name,&font_cn_16,RED); lv_obj_align(nm,LV_ALIGN_LEFT_MID,0,0);
+  lv_obj_t*nm=label(row,name,&font_cn_16,col); lv_obj_align(nm,LV_ALIGN_LEFT_MID,0,0);
   lv_obj_add_event_cb(row,cb,LV_EVENT_CLICKED,nullptr);
+  return nm;
 }
 static void addStepper(lv_obj_t*parent,const char*name,Stepper s){
   // phone-settings list row: [name 1fr | value | >], tap opens editor overlay
@@ -480,6 +537,7 @@ static void addStepper(lv_obj_t*parent,const char*name,Stepper s){
   lv_obj_set_scroll_on_focus(row,false); // v31 official snap example
   lv_obj_t*nm=label(row,name,&font_cn_16,TXT);
   lv_obj_set_grid_cell(nm,LV_GRID_ALIGN_START,0,1,LV_GRID_ALIGN_CENTER,0,1);
+  if(nSteppers>=MAX_STEPPERS) return; // fail closed, never overflow static arrays
   Stepper*sp=&steppers[nSteppers++]; *sp=s;
   sp->lbl=label(row,"",&font_cn_16,DIM);
   lv_obj_set_grid_cell(sp->lbl,LV_GRID_ALIGN_END,1,1,LV_GRID_ALIGN_CENTER,0,1);
@@ -489,8 +547,8 @@ static void addStepper(lv_obj_t*parent,const char*name,Stepper s){
   lv_obj_set_grid_cell(ar,LV_GRID_ALIGN_CENTER,2,1,LV_GRID_ALIGN_CENTER,0,1);
   stepperRefresh(sp);
   // store name for editor title via a static pool
-  static char namePool[48][48]; static int nameIdx=0;
-  char*nmCopy=namePool[nameIdx++%64]; strncpy(nmCopy,name,47);
+  static char namePool[MAX_STEPPERS][48]; static int nameIdx=0;
+  char*nmCopy=namePool[nameIdx++%MAX_STEPPERS]; strncpy(nmCopy,name,47); nmCopy[47]=0;
   struct RowCtx{ Stepper*sp; const char*name; };
   lv_obj_add_event_cb(row,[](lv_event_t*e){
     RowCtx*ctx=(RowCtx*)lv_event_get_user_data(e);
@@ -555,33 +613,19 @@ static lv_obj_t* scrollList(lv_obj_t*pg){
 // a compact centred dialog (small container with slide in/out animation):
 // options in a 2-column grid, current one highlighted blue; tap to select,
 // 取消 keeps the old value.
-struct ChoiceCtx{ Stepper*sp; int32_t val; };
+// r16: choice dialog pre-created once (max 6 options) and reused;
+// recreating overlay+buttons on every tap added popup latency.
 static lv_obj_t* choiceOverlay=nullptr; static lv_obj_t* choiceBox=nullptr;
+static lv_obj_t* choiceTitleLbl=nullptr; static lv_obj_t* choiceGrid=nullptr;
+static lv_obj_t* choiceBtns[6]={nullptr}; static lv_obj_t* choiceBtnLbls[6]={nullptr};
+static Stepper* choiceTarget=nullptr;
 static void closeChoice(){
   if(!choiceOverlay) return;
-  lv_obj_t*ov=choiceOverlay; lv_obj_t*box=choiceBox;
-  choiceOverlay=nullptr; choiceBox=nullptr;
-  if(!box){ lv_obj_delete_async(ov); lv_obj_invalidate(lv_screen_active()); return; }
-  lv_anim_del(box,animSlideY);
-  lv_anim_t a; lv_anim_init(&a);
-  lv_anim_set_var(&a,box); lv_anim_set_exec_cb(&a,animSlideY);
-  lv_anim_set_values(&a,0,18); lv_anim_set_duration(&a,T_FAST);
-  lv_anim_set_path_cb(&a,lv_anim_path_ease_in);
-  lv_anim_set_user_data(&a,ov);
-  lv_anim_set_completed_cb(&a,[](lv_anim_t*an){
-    lv_obj_t*ov=(lv_obj_t*)lv_anim_get_user_data(an);
-    if(ov) lv_obj_delete_async(ov); // v29: async delete
-    lv_obj_invalidate(lv_screen_active());
-  });
-  lv_anim_start(&a);
+  if(lv_obj_has_flag(choiceOverlay,LV_OBJ_FLAG_HIDDEN)) return;
+  animOutHide(choiceBox); // hides overlay on completion, kept for reuse
 }
-static void openChoice(Stepper*sp,const char*title){
-  closeEditor();
-  closeChoice();
-  int n=(int)(sp->hi-sp->lo)+1;
-  int rows=(n+1)/2;
-  int gridH=rows*44+(rows-1)*8;
-  int boxH=DIALOG_PAD*2+30+8+gridH+8+40;
+static void buildChoiceOnce(){
+  if(choiceOverlay) return;
   choiceOverlay=lv_obj_create(lv_layer_top());
   lv_obj_set_size(choiceOverlay,lv_pct(100),lv_pct(100));
   lv_obj_set_style_bg_color(choiceOverlay,SCRIM,0);
@@ -592,48 +636,70 @@ static void openChoice(Stepper*sp,const char*title){
   choiceBox=lv_obj_create(choiceOverlay);
   lv_obj_t*box=choiceBox;
   cardVisual(box);
-  lv_obj_set_size(box,320,boxH);
+  lv_obj_set_size(box,320,200);
   lv_obj_center(box);
   colFlex(box,DIALOG_PAD,8);
   lv_obj_add_flag(box,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
   lv_obj_clear_flag(box,LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_t*tl=label(box,title,&font_cn_20,TXT);
-  lv_obj_set_width(tl,lv_pct(100)); lv_obj_set_height(tl,30);
-  lv_obj_t*grid=lv_obj_create(box);
-  lv_obj_set_width(grid,lv_pct(100)); lv_obj_set_height(grid,gridH);
+  choiceTitleLbl=label(box,"",&font_cn_20,TXT);
+  lv_obj_set_width(choiceTitleLbl,lv_pct(100)); lv_obj_set_height(choiceTitleLbl,30);
+  choiceGrid=lv_obj_create(box);
+  lv_obj_set_width(choiceGrid,lv_pct(100)); lv_obj_set_height(choiceGrid,44);
   static const int32_t gcols[]={LV_GRID_FR(1),LV_GRID_FR(1),LV_GRID_TEMPLATE_LAST};
   static const int32_t grows[]={44,44,44,LV_GRID_TEMPLATE_LAST};
-  lv_obj_set_grid_dsc_array(grid,gcols,grows);
-  lv_obj_set_style_pad_row(grid,8,0); lv_obj_set_style_pad_column(grid,8,0);
-  lv_obj_set_style_bg_opa(grid,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(grid,0,0);
-  lv_obj_set_style_pad_all(grid,0,0); lv_obj_clear_flag(grid,LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(grid,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-  int ci=constrain((int)lroundf(stepperVal(sp)),(int)sp->lo,(int)sp->hi)-(int)sp->lo;
-  for(int i=0;i<n;i++){
-    bool sel=(i==ci);
-    lv_obj_t*b=lv_btn_create(grid);
+  lv_obj_set_grid_dsc_array(choiceGrid,gcols,grows);
+  lv_obj_set_style_pad_row(choiceGrid,8,0); lv_obj_set_style_pad_column(choiceGrid,8,0);
+  lv_obj_set_style_bg_opa(choiceGrid,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(choiceGrid,0,0);
+  lv_obj_set_style_pad_all(choiceGrid,0,0); lv_obj_clear_flag(choiceGrid,LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(choiceGrid,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+  for(int i=0;i<6;i++){
+    lv_obj_t*b=lv_btn_create(choiceGrid);
     lv_obj_set_grid_cell(b,LV_GRID_ALIGN_STRETCH,i%2,1,LV_GRID_ALIGN_STRETCH,i/2,1);
-    raisedBtn(b,sel?PRIMARY:CARD,sel?PRIMARY_DARK:PRESSED,sel?PRIMARY_DARK:LINE);
-    lv_obj_t*t=label(b,sp->map[i],&font_cn_16,sel?WHITE:TXT);
-    lv_obj_center(t);
-    ChoiceCtx*c=new ChoiceCtx{sp,(int32_t)(sp->lo+i)};
+    raisedBtn(b,CARD,PRESSED,LINE);
+    choiceBtnLbls[i]=label(b,"",&font_cn_16,TXT); lv_obj_center(choiceBtnLbls[i]);
+    choiceBtns[i]=b;
     lv_obj_add_event_cb(b,[](lv_event_t*e){
-      ChoiceCtx*c=(ChoiceCtx*)lv_event_get_user_data(e);
-      Stepper*s=c->sp; float v=(float)c->val;
-      if(s->fp)*s->fp=v; else if(s->ip)*s->ip=(int32_t)v;
-      else if(s->up)*s->up=(uint16_t)v; else *s->bp=(uint8_t)v;
-      stepperRefresh(s); paramsSave(); audioConfirm();
+      int i=(int)(intptr_t)lv_event_get_user_data(e);
+      Stepper*sp=choiceTarget; if(!sp) return;
+      float v=sp->lo+i;
+      if(sp->fp)*sp->fp=v; else if(sp->ip)*sp->ip=(int32_t)v;
+      else if(sp->up)*sp->up=(uint16_t)v; else *sp->bp=(uint8_t)v;
+      stepperRefresh(sp); paramsSave(); audioConfirm();
       closeChoice();
-    },LV_EVENT_CLICKED,c);
-    lv_obj_add_event_cb(b,[](lv_event_t*e){ delete (ChoiceCtx*)lv_event_get_user_data(e); },
-                        LV_EVENT_DELETE,c);
+    },LV_EVENT_CLICKED,(void*)(intptr_t)i);
   }
   lv_obj_t*cancel=lv_btn_create(box);
   lv_obj_set_width(cancel,lv_pct(100)); lv_obj_set_height(cancel,40);
   raisedBtn(cancel,CARD,PRESSED,LINE);
   lv_obj_t*ct=label(cancel,"取消",&font_cn_16,DIM); lv_obj_center(ct);
   lv_obj_add_event_cb(cancel,[](lv_event_t*){ audioClick(); closeChoice(); },LV_EVENT_CLICKED,nullptr);
-  animIn(box);
+  lv_obj_add_flag(choiceOverlay,LV_OBJ_FLAG_HIDDEN);
+}
+static void openChoice(Stepper*sp,const char*title){
+  closeEditor();
+  buildChoiceOnce();
+  choiceTarget=sp;
+  int n=(int)(sp->hi-sp->lo)+1; if(n>6) n=6;
+  int rows=(n+1)/2;
+  int gridH=rows*44+(rows-1)*8;
+  int boxH=DIALOG_PAD*2+30+8+gridH+8+40;
+  lv_obj_set_size(choiceBox,320,boxH); lv_obj_center(choiceBox);
+  lv_obj_set_height(choiceGrid,gridH);
+  lv_label_set_text(choiceTitleLbl,title);
+  int ci=constrain((int)lroundf(stepperVal(sp)),(int)sp->lo,(int)sp->hi)-(int)sp->lo;
+  for(int i=0;i<6;i++){
+    if(i>=n){ lv_obj_add_flag(choiceBtns[i],LV_OBJ_FLAG_HIDDEN); continue; }
+    lv_obj_clear_flag(choiceBtns[i],LV_OBJ_FLAG_HIDDEN);
+    bool sel=(i==ci);
+    lv_obj_set_style_bg_color(choiceBtns[i],sel?PRIMARY:CARD,0);
+    lv_obj_set_style_bg_color(choiceBtns[i],sel?PRIMARY_DARK:PRESSED,LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(choiceBtns[i],sel?PRIMARY_DARK:LINE,0);
+    lv_label_set_text(choiceBtnLbls[i],sp->map[i]);
+    lv_obj_set_style_text_color(choiceBtnLbls[i],sel?WHITE:TXT,0);
+  }
+  lv_obj_clear_flag(choiceOverlay,LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(choiceOverlay);
+  animIn(choiceBox);
 }
 
 // v34 stop-timer screen: opened from the home header entry (only shown when
@@ -642,14 +708,19 @@ static void openChoice(Stepper*sp,const char*title){
 // countdown (0h0m cancels). Countdown itself is NOT persisted.
 static lv_obj_t* timerOv=nullptr;
 static uint16_t dlgTimerH=0,dlgTimerM=0;
-static lv_obj_t* lblTimerH=nullptr; static lv_obj_t* lblTimerM=nullptr;
+static lv_obj_t* lblTimerH=nullptr; static lv_obj_t* lblTimerM=nullptr; static lv_obj_t* lblTimerTotal=nullptr;
+static bool timerSelHour=true; // v37 selected segment of the unified HH:MM control
 static void timerValsRefresh(){
   char b[8];
   if(lblTimerH){ snprintf(b,sizeof b,"%02u",(unsigned)dlgTimerH); setTextIfChanged(lblTimerH,b); }
   if(lblTimerM){ snprintf(b,sizeof b,"%02u",(unsigned)dlgTimerM); setTextIfChanged(lblTimerM,b); }
+  if(lblTimerTotal){ char t[48];
+    if(dlgTimerH||dlgTimerM) snprintf(t,sizeof t,"%u时%02u分后停止",(unsigned)dlgTimerH,(unsigned)dlgTimerM);
+    else snprintf(t,sizeof t,"0时0分取消定时");
+    setTextIfChanged(lblTimerTotal,t); }
 }
-static void timerStep(int code, bool sound){ // 0=H- 1=H+ 2=M- 3=M+
-  bool hour=code<2; int d=(code&1)?1:-1;
+static void timerStep(int code, bool sound){ // v37: 0=- 1=+ on selected segment
+  bool hour=timerSelHour; int d=code?1:-1;
   if(hour){ int v=(int)dlgTimerH+d; if(v<0)v=23; if(v>23)v=0; dlgTimerH=(uint16_t)v; }
   else { int v=(int)dlgTimerM+d; if(v<0)v=59; if(v>59)v=0; dlgTimerM=(uint16_t)v; }
   if(sound) audioClick(); // hold-repeat ticks silently
@@ -667,23 +738,54 @@ static lv_obj_t* timerSpinButton(lv_obj_t*parent,int code,const char*sign){
   },LV_EVENT_ALL,(void*)(intptr_t)code);
   return b;
 }
-static lv_obj_t* timerSpinBox(lv_obj_t*parent,const char*name,lv_obj_t**valOut,int codeMinus,int codePlus){
+// v37 unified time input: ONE HH:MM control. Tap the hour or minute
+// segment to select it (sunken highlight), the single - / + pair adjusts
+// the selected segment (hold repeats). Replaces the two split spin cards.
+static lv_obj_t* segH=nullptr; static lv_obj_t* segM=nullptr;
+static void timerSegRefresh(){
+  if(segH) lv_obj_set_style_bg_color(segH,timerSelHour?SUNKEN:CARD,0);
+  if(segM) lv_obj_set_style_bg_color(segM,timerSelHour?CARD:SUNKEN,0);
+  if(lblTimerH) lv_obj_set_style_text_color(lblTimerH,timerSelHour?PRIMARY:TXT,0);
+  if(lblTimerM) lv_obj_set_style_text_color(lblTimerM,timerSelHour?TXT:PRIMARY,0);
+}
+static lv_obj_t* timerSegment(lv_obj_t*parent,bool hour,lv_obj_t**valOut){
+  lv_obj_t*b=lv_btn_create(parent);
+  lv_obj_set_size(b,104,76);
+  lv_obj_set_style_radius(b,R_BTN,0);
+  lv_obj_set_style_border_width(b,1,0);
+  lv_obj_set_style_border_color(b,LINE,0);
+  lv_obj_set_style_shadow_width(b,0,0);
+  lv_obj_set_style_bg_color(b,CARD,0);
+  lv_obj_set_style_bg_color(b,PRESSED,LV_STATE_PRESSED);
+  lv_obj_t*v=label(b,"00",&font_num_48,TXT); lv_obj_center(v);
+  *valOut=v;
+  lv_obj_add_event_cb(b,[](lv_event_t*e){ audioClick();
+    timerSelHour=(bool)(intptr_t)lv_event_get_user_data(e); timerSegRefresh();
+  },LV_EVENT_CLICKED,(void*)(intptr_t)(hour?1:0));
+  return b;
+}
+static lv_obj_t* timerUnified(lv_obj_t*parent){
   lv_obj_t*c=card(parent);
-  lv_obj_set_flex_grow(c,1); lv_obj_set_height(c,lv_pct(100));
-  colFlex(c,CARD_PAD,4);
+  lv_obj_set_width(c,lv_pct(100)); lv_obj_set_flex_grow(c,1);
+  colFlex(c,CARD_PAD,6);
   lv_obj_set_flex_align(c,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
-  label(c,name,&font_cn_16,DIM);
+  // the single HH:MM field: [ - ] [ HH ] : [ MM ] [ + ]
   lv_obj_t*r=lv_obj_create(c);
-  lv_obj_set_width(r,lv_pct(100)); lv_obj_set_height(r,56);
+  lv_obj_set_width(r,lv_pct(100)); lv_obj_set_height(r,76);
   lv_obj_set_flex_flow(r,LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(r,LV_FLEX_ALIGN_SPACE_BETWEEN,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_flex_align(r,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column(r,8,0);
   lv_obj_set_style_bg_opa(r,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(r,0,0);
   lv_obj_set_style_pad_all(r,0,0); lv_obj_clear_flag(r,LV_OBJ_FLAG_SCROLLABLE);
-  timerSpinButton(r,codeMinus,"-");
-  lv_obj_t*v=label(r,"00",&font_num_48,TXT); // tabular digits: constant width
-  lv_obj_set_width(v,72); lv_obj_set_style_text_align(v,LV_TEXT_ALIGN_CENTER,0);
-  *valOut=v;
-  timerSpinButton(r,codePlus,"+");
+  lv_obj_add_flag(r,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+  timerSpinButton(r,0,"-"); // code remapped in timerStep via selection
+  segH=timerSegment(r,true,&lblTimerH);
+  lv_obj_t*colon=label(r,":",&font_num_48,DIM);
+  lv_obj_set_width(colon,20); lv_obj_set_style_text_align(colon,LV_TEXT_ALIGN_CENTER,0);
+  segM=timerSegment(r,false,&lblTimerM);
+  timerSpinButton(r,1,"+");
+  lv_obj_t*hint=label(c,"点选时或分",&font_cn_14,DIM);
+  (void)hint;
   return c;
 }
 static void closeTimerScreen(){
@@ -704,18 +806,26 @@ static void openTimerScreen(){
     lv_obj_set_style_bg_opa(hdr,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(hdr,0,0);
     lv_obj_set_style_pad_all(hdr,0,0); lv_obj_clear_flag(hdr,LV_OBJ_FLAG_SCROLLABLE);
     label(hdr,"定时停止",&font_cn_20,TXT);
-    // two spin cards: 时 (00-23) / 分 (00-59)
-    lv_obj_t*rowc=lv_obj_create(timerOv);
-    lv_obj_set_width(rowc,lv_pct(100)); lv_obj_set_flex_grow(rowc,1);
-    lv_obj_set_flex_flow(rowc,LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(rowc,10,0);
-    lv_obj_set_style_bg_opa(rowc,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(rowc,0,0);
-    lv_obj_set_style_pad_all(rowc,0,0); lv_obj_clear_flag(rowc,LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(rowc,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-    timerSpinBox(rowc,"时",&lblTimerH,0,1);
-    timerSpinBox(rowc,"分",&lblTimerM,2,3);
-    { lv_obj_t*hl=label(timerOv,"定时时间到自动停止运行",&font_cn_14,DIM); // glyph-safe wording
-      lv_obj_set_style_pad_top(hl,4,0); } // keep the hint clear of the card shadow above
+    timerUnified(timerOv); // v37 one HH:MM control (00:00-23:59)
+    { // v36 quick presets + live total (时/分 two-segment, range 0:00-23:59)
+      lv_obj_t*prow=lv_obj_create(timerOv);
+      lv_obj_set_width(prow,lv_pct(100)); lv_obj_set_height(prow,36);
+      lv_obj_set_flex_flow(prow,LV_FLEX_FLOW_ROW);
+      lv_obj_set_style_pad_column(prow,8,0);
+      lv_obj_set_style_bg_opa(prow,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(prow,0,0);
+      lv_obj_set_style_pad_all(prow,0,0); lv_obj_clear_flag(prow,LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_add_flag(prow,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+      static const struct{const char*t;uint16_t m;} PRE[]={{"30分",30},{"1时",60},{"2时",120},{"4时",240},{"8时",480}};
+      for(auto&pr:PRE){ lv_obj_t*chip=lv_btn_create(prow);
+        lv_obj_set_flex_grow(chip,1); lv_obj_set_height(chip,36);
+        raisedBtn(chip,CARD,PRESSED,LINE);
+        lv_obj_t*ct=label(chip,pr.t,&font_cn_14,TXT); lv_obj_center(ct);
+        lv_obj_add_event_cb(chip,[](lv_event_t*e){ audioClick();
+          uint16_t m=(uint16_t)(intptr_t)lv_event_get_user_data(e);
+          dlgTimerH=m/60; dlgTimerM=m%60; timerValsRefresh();
+        },LV_EVENT_CLICKED,(void*)(intptr_t)pr.m); }
+      lblTimerTotal=label(timerOv,"0时0分取消定时",&font_cn_14,DIM);
+      lv_obj_set_style_pad_top(lblTimerTotal,2,0); }
     lv_obj_t*brow=lv_obj_create(timerOv);
     lv_obj_set_width(brow,lv_pct(100)); lv_obj_set_height(brow,44);
     lv_obj_set_flex_flow(brow,LV_FLEX_FLOW_ROW);
@@ -738,8 +848,8 @@ static void openTimerScreen(){
   }
   // seed from the active countdown's remaining time (or 00:00)
   uint16_t rem=S.timerMinShown;
-  dlgTimerH=rem/60; dlgTimerM=rem%60;
-  timerValsRefresh();
+  dlgTimerH=rem/60; dlgTimerM=rem%60; timerSelHour=true;
+  timerValsRefresh(); timerSegRefresh();
   lv_obj_clear_flag(timerOv,LV_OBJ_FLAG_HIDDEN);
   lv_obj_move_foreground(timerOv);
 }
@@ -886,8 +996,27 @@ static void buildHome(lv_obj_t*pg){
   lv_obj_set_style_transform_height(lblHomeTimer,0,LV_STATE_PRESSED);
   lv_obj_clear_flag(lblHomeTimer,LV_OBJ_FLAG_SCROLLABLE);
   { lv_obj_t*tl=label(lblHomeTimer,"定时",&font_cn_14,DIM); lv_obj_center(tl); }
+  lv_obj_set_ext_click_area(lblHomeTimer,8);
   lv_obj_add_event_cb(lblHomeTimer,[](lv_event_t*){ audioClick(); openTimerScreen(); },LV_EVENT_CLICKED,nullptr);
   lv_obj_add_flag(lblHomeTimer,LV_OBJ_FLAG_HIDDEN);
+  // r4 program entry: only visible when the 设置页 program switch is on;
+  // tap opens the program page (it has no nav tab). Blue while running.
+  lblHomeProg=lv_btn_create(hdr);
+  lv_obj_set_size(lblHomeProg,LV_SIZE_CONTENT,26);
+  lv_obj_set_style_bg_color(lblHomeProg,SUNKEN,0);
+  lv_obj_set_style_bg_color(lblHomeProg,ROW_PRESSED,LV_STATE_PRESSED);
+  lv_obj_set_style_radius(lblHomeProg,13,0);
+  lv_obj_set_style_border_color(lblHomeProg,LINE,0); lv_obj_set_style_border_width(lblHomeProg,1,0);
+  lv_obj_set_style_shadow_width(lblHomeProg,0,0);
+  lv_obj_set_style_pad_left(lblHomeProg,10,0); lv_obj_set_style_pad_right(lblHomeProg,10,0);
+  lv_obj_set_style_pad_top(lblHomeProg,0,0); lv_obj_set_style_pad_bottom(lblHomeProg,0,0);
+  lv_obj_set_style_transform_width(lblHomeProg,0,LV_STATE_PRESSED);
+  lv_obj_set_style_transform_height(lblHomeProg,0,LV_STATE_PRESSED);
+  lv_obj_clear_flag(lblHomeProg,LV_OBJ_FLAG_SCROLLABLE);
+  { lv_obj_t*pl=label(lblHomeProg,"程序 >",&font_cn_14,DIM); lv_obj_center(pl); }
+  lv_obj_set_ext_click_area(lblHomeProg,8);
+  lv_obj_add_event_cb(lblHomeProg,[](lv_event_t*){ audioClick(); showPage(2); },LV_EVENT_CLICKED,nullptr);
+  lv_obj_add_flag(lblHomeProg,LV_OBJ_FLAG_HIDDEN);
   makeWarnPill(hdr,0);
 
   faultBanner=lv_obj_create(pg);
@@ -1171,33 +1300,427 @@ static void addEngEntry(lv_obj_t*title){
             lv_tick_elaps(pressTick)>=3000) askEngMode();
   },LV_EVENT_ALL,nullptr);
 }
+// ---- 程序段 (ramp/soak) page ----
+// Recipe chips + run controls + segment list (tap a segment to edit
+// target temperature and HH:MM duration). Engine in program.cpp.
+static lv_obj_t* lblProgState=nullptr,*lblProgDetail=nullptr,*barProgSeg=nullptr;
+static lv_obj_t* progRecipeBtns[PROG_RECIPES]={nullptr};
+static lv_obj_t* progSegBadges[PROG_SEGS]={nullptr};
+static lv_obj_t* progSegTargets[PROG_SEGS]={nullptr};
+static lv_obj_t* progSegMetas[PROG_SEGS]={nullptr};
+static lv_obj_t* progSegRows[PROG_SEGS]={nullptr};
+static uint8_t g_waitTmp=0, g_resumeTmp=1, g_segCountTmp=4;
+static int progEditSeg=-1;
+static lv_obj_t* progEditOv=nullptr;
+static lv_obj_t* lblProgEditTitle=nullptr,*lblProgEditTarget=nullptr;
+static lv_obj_t* lblProgEditH=nullptr,*lblProgEditM=nullptr;
+static lv_obj_t* progEditSegH=nullptr,*progEditSegM=nullptr;
+static uint16_t progEditDurH=0,progEditDurM=0;
+static bool progEditSelHour=true;
+static Stepper progTargetStepper;
+static float progEditTargetTmp=0; // staged: 取消 discards target too, 保存 commits both
+static const char* progTypeText(int8_t t){ return t>0?"升温":t<0?"降温":"保温"; }
+static void progSegRowsRefresh(){
+  const ProgRecipe&r=PG.recipes[PG.curRecipe];
+  // r5: style writes invalidate; only touch rows/buttons whose
+  // active/selected state actually changed since last refresh.
+  static int lastActive=-2,lastRecipe=-2;
+  int activeIdx=programActive()&&S.progRecipe==PG.curRecipe?(int)S.progSeg:-1;
+  bool styleDirty=(activeIdx!=lastActive||PG.curRecipe!=lastRecipe);
+  lastActive=activeIdx; lastRecipe=PG.curRecipe;
+  for(int i=0;i<PROG_SEGS;i++){
+    if(!progSegRows[i]) continue;
+    if(i>=r.segCount){ lv_obj_add_flag(progSegRows[i],LV_OBJ_FLAG_HIDDEN); continue; }
+    lv_obj_clear_flag(progSegRows[i],LV_OBJ_FLAG_HIDDEN);
+    float start=i==0?P.setpoint:r.segs[i-1].target;
+    int8_t ty=r.segs[i].target>start+0.05f?1:(r.segs[i].target<start-0.05f?-1:0);
+    bool active=programActive()&&S.progRecipe==PG.curRecipe&&S.progSeg==i;
+    char b[48];
+    snprintf(b,sizeof b,"%.1f℃",r.segs[i].target);
+    setTextIfChanged(progSegTargets[i],b);
+    snprintf(b,sizeof b,"%02u:%02u · %s",r.segs[i].durMin/60,r.segs[i].durMin%60,progTypeText(ty));
+    setTextIfChanged(progSegMetas[i],b);
+    if(styleDirty){ // active segment: sunken row + blue number badge, others flat
+      lv_obj_set_style_bg_opa(progSegRows[i],active?LV_OPA_COVER:LV_OPA_TRANSP,0);
+      lv_obj_set_style_bg_color(progSegRows[i],SUNKEN,0);
+      lv_obj_set_style_bg_color(progSegBadges[i],active?PRIMARY:ROW_PRESSED,0);
+      lv_obj_set_style_text_color(lv_obj_get_child(progSegBadges[i],0),active?WHITE:DIM,0);
+    }
+    setTextColorIfChanged(progSegTargets[i],active?PRIMARY:ORANGE);
+  }
+  if(styleDirty) for(int i=0;i<PROG_RECIPES;i++) if(progRecipeBtns[i]){
+    bool sel=i==PG.curRecipe;
+    lv_obj_set_style_bg_color(progRecipeBtns[i],sel?PRIMARY:CARD,0);
+    lv_obj_set_style_text_color(lv_obj_get_child(progRecipeBtns[i],0),sel?WHITE:TXT,0);
+  }
+}
+static void progEditRefresh(){
+  char b[48];
+  if(lblProgEditTitle){ snprintf(b,sizeof b,"配方%d · 第%d段",PG.curRecipe+1,progEditSeg+1);
+    setTextIfChanged(lblProgEditTitle,b); }
+  if(lblProgEditTarget){ snprintf(b,sizeof b,"%.1f ℃",progEditTargetTmp);
+    setTextIfChanged(lblProgEditTarget,b); }
+  if(lblProgEditH){ snprintf(b,sizeof b,"%02u",progEditDurH); setTextIfChanged(lblProgEditH,b); }
+  if(lblProgEditM){ snprintf(b,sizeof b,"%02u",progEditDurM); setTextIfChanged(lblProgEditM,b); }
+  if(progEditSegH) lv_obj_set_style_bg_color(progEditSegH,progEditSelHour?SUNKEN:CARD,0);
+  if(progEditSegM) lv_obj_set_style_bg_color(progEditSegM,progEditSelHour?CARD:SUNKEN,0);
+}
+static void progEditStep(int code){
+  int d=code?1:-1;
+  if(progEditSelHour){ int v=(int)progEditDurH+d; progEditDurH=(uint16_t)(v<0?23:v>23?0:v); }
+  else { int v=(int)progEditDurM+d; progEditDurM=(uint16_t)(v<0?59:v>59?0:v); }
+  progEditRefresh();
+}
+static void openProgSegEditor(int seg){
+  progEditSeg=seg;
+  uint16_t dur=PG.recipes[PG.curRecipe].segs[seg].durMin;
+  progEditDurH=dur/60; progEditDurM=dur%60; progEditSelHour=true;
+  progEditTargetTmp=PG.recipes[PG.curRecipe].segs[seg].target;
+  if(!progEditOv){
+    progEditOv=lv_obj_create(lv_layer_top());
+    lv_obj_set_size(progEditOv,lv_pct(100),lv_pct(100));
+    lv_obj_set_style_bg_color(progEditOv,BG,0);
+    lv_obj_set_style_border_width(progEditOv,0,0);
+    lv_obj_clear_flag(progEditOv,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(progEditOv,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    colFlex(progEditOv,PAGE_PAD,8);
+    lblProgEditTitle=label(progEditOv,"", &font_cn_20,TXT);
+    // target temperature row: tap value -> numeric keypad
+    lv_obj_t*tc=card(progEditOv); lv_obj_set_width(tc,lv_pct(100)); lv_obj_set_height(tc,76);
+    lv_obj_set_flex_flow(tc,LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(tc,LV_FLEX_ALIGN_SPACE_BETWEEN,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+    label(tc,"目标温度",&font_cn_16,TXT);
+    lv_obj_t*tv=lv_btn_create(tc); lv_obj_set_size(tv,150,48);
+    raisedBtn(tv,SUNKEN,PRESSED,LINE);
+    lblProgEditTarget=label(tv,"",&font_cn_20,ORANGE); lv_obj_center(lblProgEditTarget);
+    lv_obj_add_event_cb(tv,[](lv_event_t*){ audioClick();
+      progTargetStepper={&progEditTargetTmp,
+        nullptr,nullptr,nullptr,0.5f,P.spMin,P.spMax,nullptr,"%.1f"};
+      g_editConfirmHook=[](){ progEditRefresh(); }; // staged only; 保存 commits
+      openEditor(&progTargetStepper,"目标温度 ℃");
+    },LV_EVENT_CLICKED,nullptr);
+    // duration: one HH:MM control, tap segment then -/+ (hold repeats)
+    lv_obj_t*dc=card(progEditOv); lv_obj_set_width(dc,lv_pct(100)); lv_obj_set_flex_grow(dc,1);
+    colFlex(dc,10,4);
+    lv_obj_set_flex_align(dc,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+    label(dc,"段时长（时:分，00:00 跳过此段）",&font_cn_14,DIM);
+    lv_obj_t*r=lv_obj_create(dc);
+    lv_obj_set_width(r,lv_pct(100)); lv_obj_set_height(r,64);
+    lv_obj_set_flex_flow(r,LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(r,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(r,8,0);
+    lv_obj_set_style_bg_opa(r,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(r,0,0);
+    lv_obj_set_style_pad_all(r,0,0); lv_obj_clear_flag(r,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(r,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    auto spin=[&](int code,const char*sign){
+      lv_obj_t*b=lv_btn_create(r); lv_obj_set_size(b,56,56);
+      raisedBtn(b,ROW_PRESSED,PRESSED,LINE);
+      lv_obj_t*t=label(b,sign,&lv_font_montserrat_28,TXT); lv_obj_center(t);
+      lv_obj_add_event_cb(b,[](lv_event_t*e){
+        lv_event_code_t ec=lv_event_get_code(e);
+        if(ec==LV_EVENT_CLICKED||ec==LV_EVENT_LONG_PRESSED||ec==LV_EVENT_LONG_PRESSED_REPEAT){
+          if(ec==LV_EVENT_CLICKED) audioClick();
+          progEditStep((int)(intptr_t)lv_event_get_user_data(e));
+        }
+      },LV_EVENT_ALL,(void*)(intptr_t)code);
+    };
+    auto segBtn=[&](bool hour,lv_obj_t**box,lv_obj_t**val){
+      lv_obj_t*b=lv_btn_create(r); lv_obj_set_size(b,104,64);
+      lv_obj_set_style_radius(b,R_BTN,0);
+      lv_obj_set_style_border_width(b,1,0);
+      lv_obj_set_style_border_color(b,LINE,0);
+      lv_obj_set_style_shadow_width(b,0,0);
+      lv_obj_set_style_bg_color(b,CARD,0);
+      lv_obj_set_style_bg_color(b,PRESSED,LV_STATE_PRESSED);
+      *val=label(b,"00",&font_num_48,TXT); lv_obj_center(*val);
+      *box=b;
+      lv_obj_add_event_cb(b,[](lv_event_t*e){ audioClick();
+        progEditSelHour=(bool)(intptr_t)lv_event_get_user_data(e); progEditRefresh();
+      },LV_EVENT_CLICKED,(void*)(intptr_t)(hour?1:0));
+    };
+    spin(0,"-");
+    segBtn(true,&progEditSegH,&lblProgEditH);
+    lv_obj_t*colon=label(r,":",&font_num_48,DIM);
+    lv_obj_set_width(colon,20); lv_obj_set_style_text_align(colon,LV_TEXT_ALIGN_CENTER,0);
+    segBtn(false,&progEditSegM,&lblProgEditM);
+    spin(1,"+");
+    lv_obj_t*brow=lv_obj_create(progEditOv);
+    lv_obj_set_width(brow,lv_pct(100)); lv_obj_set_height(brow,44);
+    lv_obj_set_flex_flow(brow,LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(brow,8,0);
+    lv_obj_set_style_bg_opa(brow,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(brow,0,0);
+    lv_obj_set_style_pad_all(brow,0,0); lv_obj_clear_flag(brow,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(brow,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    lv_obj_t*cancel=lv_btn_create(brow); lv_obj_set_flex_grow(cancel,1); lv_obj_set_height(cancel,44);
+    raisedBtn(cancel,CARD,PRESSED,LINE);
+    lv_obj_t*ct=label(cancel,"取消",&font_cn_16,DIM); lv_obj_center(ct);
+    lv_obj_add_event_cb(cancel,[](lv_event_t*){ audioClick();
+      lv_obj_add_flag(progEditOv,LV_OBJ_FLAG_HIDDEN); lv_obj_invalidate(lv_screen_active());
+    },LV_EVENT_CLICKED,nullptr);
+    lv_obj_t*ok=lv_btn_create(brow); lv_obj_set_flex_grow(ok,1); lv_obj_set_height(ok,44);
+    raisedBtn(ok,PRIMARY,PRIMARY_DARK,PRIMARY_DARK);
+    lv_obj_t*ot=label(ok,"保存",&font_cn_16,WHITE); lv_obj_center(ot);
+    lv_obj_add_event_cb(ok,[](lv_event_t*){ audioConfirm();
+      PG.recipes[PG.curRecipe].segs[progEditSeg].target=progEditTargetTmp;
+      PG.recipes[PG.curRecipe].segs[progEditSeg].durMin=progEditDurH*60+progEditDurM;
+      programSave(); progSegRowsRefresh();
+      lv_obj_add_flag(progEditOv,LV_OBJ_FLAG_HIDDEN); lv_obj_invalidate(lv_screen_active());
+    },LV_EVENT_CLICKED,nullptr);
+  }
+  progEditRefresh();
+  lv_obj_clear_flag(progEditOv,LV_OBJ_FLAG_HIDDEN);
+  lv_obj_move_foreground(progEditOv);
+}
+static lv_obj_t* progCtlBtn(lv_obj_t*row,const char*txt,int8_t cmd,bool primary,bool danger=false){
+  lv_obj_t*b=lv_btn_create(row); lv_obj_set_flex_grow(b,1); lv_obj_set_height(b,42);
+  raisedBtn(b,primary?PRIMARY:CARD,primary?PRIMARY_DARK:PRESSED,primary?PRIMARY_DARK:LINE);
+  lv_obj_t*t=label(b,txt,&font_cn_16,primary?WHITE:(danger?RED:TXT)); lv_obj_center(t);
+  lv_obj_add_event_cb(b,[](lv_event_t*e){
+    int8_t cmd=(int8_t)(intptr_t)lv_event_get_user_data(e);
+    // state-aware: no silent no-ops with a confirm chime, and 启动
+    // while running/paused does not restart the profile by accident
+    bool ok = cmd==PROG_CMD_START ? !programActive() :
+              cmd==PROG_CMD_PAUSE ? S.progState==PROG_RUN :
+              cmd==PROG_CMD_RESUME ? S.progState==PROG_PAUSE :
+              programActive(); // skip/stop
+    if(!ok){ audioClick(); return; }
+    audioConfirm();
+    programRequest(cmd,PG.curRecipe);
+  },LV_EVENT_CLICKED,(void*)(intptr_t)cmd);
+  return b;
+}
+static void buildProgram(lv_obj_t*pg){
+  // r4 layout: [标题+返回] / [左:状态卡+配方2x2 | 右:段列表滚动] / [控制栏]
+  // Hierarchy: state first, recipe second, segments are the main
+  // content, run controls pinned at the bottom (启动 primary, 停止 red).
+  colFlex(pg,PAGE_PAD,PAGE_GAP);
+  lv_obj_add_flag(pg,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+  lv_obj_t*hdr=pageHeader(pg,"程序段",nullptr);
+  lv_obj_t*back=lv_btn_create(hdr);
+  lv_obj_set_size(back,LV_SIZE_CONTENT,26);
+  lv_obj_set_style_bg_color(back,SUNKEN,0);
+  lv_obj_set_style_bg_color(back,ROW_PRESSED,LV_STATE_PRESSED);
+  lv_obj_set_style_radius(back,13,0);
+  lv_obj_set_style_border_color(back,LINE,0); lv_obj_set_style_border_width(back,1,0);
+  lv_obj_set_style_shadow_width(back,0,0);
+  lv_obj_set_style_pad_left(back,10,0); lv_obj_set_style_pad_right(back,10,0);
+  lv_obj_set_style_pad_top(back,0,0); lv_obj_set_style_pad_bottom(back,0,0);
+  lv_obj_set_style_transform_width(back,0,LV_STATE_PRESSED);
+  lv_obj_set_style_transform_height(back,0,LV_STATE_PRESSED);
+  lv_obj_clear_flag(back,LV_OBJ_FLAG_SCROLLABLE);
+  { lv_obj_t*bl=label(back,"< 主页",&font_cn_14,DIM); lv_obj_center(bl); } // 返回 not in font subset
+  lv_obj_set_ext_click_area(back,8);
+  lv_obj_add_event_cb(back,[](lv_event_t*){ audioClick(); showPage(0); },LV_EVENT_CLICKED,nullptr);
+  makeWarnPill(hdr,2);
+  lv_obj_t*main=lv_obj_create(pg);
+  lv_obj_set_width(main,lv_pct(100)); lv_obj_set_flex_grow(main,1);
+  lv_obj_set_flex_flow(main,LV_FLEX_FLOW_ROW);
+  lv_obj_set_style_pad_column(main,12,0);
+  lv_obj_set_style_bg_opa(main,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(main,0,0);
+  lv_obj_set_style_pad_all(main,0,0); lv_obj_clear_flag(main,LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(main,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+  // left column: status card (state + detail + segment progress), recipe grid
+  lv_obj_t*left=lv_obj_create(main);
+  lv_obj_set_width(left,148); lv_obj_set_height(left,lv_pct(100));
+  lv_obj_set_flex_flow(left,LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(left,8,0);
+  lv_obj_set_style_bg_opa(left,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(left,0,0);
+  lv_obj_set_style_pad_all(left,0,0); lv_obj_clear_flag(left,LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(left,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+  lv_obj_t*stCard=card(left); colFlex(stCard,8,3);
+  lv_obj_set_width(stCard,lv_pct(100)); lv_obj_set_flex_grow(stCard,1);
+  lblProgState=label(stCard,"未运行",&font_cn_20,TXT);
+  lblProgDetail=label(stCard,"",&font_cn_14,DIM);
+  lv_obj_set_width(lblProgDetail,lv_pct(100));
+  lv_label_set_long_mode(lblProgDetail,LV_LABEL_LONG_WRAP);
+  lv_obj_set_flex_grow(lblProgDetail,1);
+  barProgSeg=lv_bar_create(stCard); lv_obj_set_style_anim_duration(barProgSeg,T_NORMAL,0);
+  lv_obj_set_width(barProgSeg,lv_pct(100)); lv_obj_set_height(barProgSeg,8);
+  lv_obj_set_style_radius(barProgSeg,4,LV_PART_MAIN); lv_obj_set_style_radius(barProgSeg,4,LV_PART_INDICATOR);
+  lv_bar_set_range(barProgSeg,0,100); lv_bar_set_value(barProgSeg,0,LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(barProgSeg,LINE,LV_PART_MAIN);
+  lv_obj_set_style_bg_color(barProgSeg,PRIMARY,LV_PART_INDICATOR);
+  lv_obj_t*rgrid=lv_obj_create(left);
+  lv_obj_set_width(rgrid,lv_pct(100)); lv_obj_set_height(rgrid,64);
+  static const int32_t rcols[]={LV_GRID_FR(1),LV_GRID_FR(1),LV_GRID_TEMPLATE_LAST};
+  static const int32_t rrows[]={28,28,LV_GRID_TEMPLATE_LAST};
+  lv_obj_set_grid_dsc_array(rgrid,rcols,rrows);
+  lv_obj_set_style_pad_row(rgrid,8,0); lv_obj_set_style_pad_column(rgrid,8,0);
+  lv_obj_set_style_bg_opa(rgrid,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(rgrid,0,0);
+  lv_obj_set_style_pad_all(rgrid,0,0); lv_obj_clear_flag(rgrid,LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(rgrid,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+  for(int i=0;i<PROG_RECIPES;i++){
+    char b[16]; snprintf(b,sizeof b,"配方%d",i+1);
+    lv_obj_t*chip=lv_btn_create(rgrid);
+    lv_obj_set_grid_cell(chip,LV_GRID_ALIGN_STRETCH,i%2,1,LV_GRID_ALIGN_STRETCH,i/2,1);
+    raisedBtn(chip,CARD,PRESSED,LINE);
+    lv_obj_t*t=label(chip,b,&font_cn_16,TXT); lv_obj_center(t);
+    progRecipeBtns[i]=chip;
+    lv_obj_add_event_cb(chip,[](lv_event_t*e){ audioClick();
+      if(programActive()) return; // locked while running: list must match the running recipe
+      PG.curRecipe=(uint8_t)(intptr_t)lv_event_get_user_data(e);
+      programSave(); progSegRowsRefresh();
+    },LV_EVENT_CLICKED,(void*)(intptr_t)i);
+  }
+  // right column: segment list + program settings (official scroll container)
+  lv_obj_t*sc=scrollList(main);
+  lv_obj_set_width(sc,200); lv_obj_set_flex_grow(sc,1); lv_obj_set_height(sc,lv_pct(100));
+  groupTitle(sc,"段设置（点段编辑）");
+  for(int i=0;i<PROG_SEGS;i++){
+    lv_obj_t*row=lv_btn_create(sc);
+    lv_obj_set_width(row,lv_pct(100)); lv_obj_set_height(row,40); // 2 rows + peek of 3rd = scroll hint
+    lv_obj_set_flex_flow(row,LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row,LV_FLEX_ALIGN_START,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(row,8,0);
+    lv_obj_set_style_bg_opa(row,LV_OPA_TRANSP,0);
+    lv_obj_set_style_bg_color(row,ROW_PRESSED,LV_STATE_PRESSED);
+    lv_obj_set_style_border_side(row,LV_BORDER_SIDE_BOTTOM,0);
+    lv_obj_set_style_border_color(row,LINE,0); lv_obj_set_style_border_width(row,1,0);
+    lv_obj_set_style_radius(row,10,0); lv_obj_set_style_shadow_width(row,0,0);
+    lv_obj_set_style_transform_width(row,0,LV_STATE_PRESSED);
+    lv_obj_set_style_transform_height(row,0,LV_STATE_PRESSED);
+    lv_obj_set_style_pad_left(row,10,0); lv_obj_set_style_pad_right(row,10,0);
+    lv_obj_set_style_pad_top(row,0,0); lv_obj_set_style_pad_bottom(row,0,0);
+    lv_obj_clear_flag(row,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_on_focus(row,false);
+    lv_obj_t*badge=lv_obj_create(row);
+    lv_obj_set_size(badge,26,26);
+    lv_obj_set_style_radius(badge,13,0);
+    lv_obj_set_style_bg_color(badge,ROW_PRESSED,0); lv_obj_set_style_bg_opa(badge,LV_OPA_COVER,0);
+    lv_obj_set_style_border_width(badge,0,0); lv_obj_set_style_pad_all(badge,0,0);
+    lv_obj_set_style_shadow_width(badge,0,0);
+    lv_obj_clear_flag(badge,LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(badge,LV_OBJ_FLAG_CLICKABLE);
+    char nb[8]; snprintf(nb,sizeof nb,"%d",i+1);
+    lv_obj_t*nl=label(badge,nb,&lv_font_montserrat_14,DIM); lv_obj_center(nl);
+    progSegBadges[i]=badge;
+    progSegTargets[i]=label(row,"",&font_cn_16,ORANGE);
+    lv_obj_set_width(progSegTargets[i],72);
+    lv_obj_clear_flag(progSegTargets[i],LV_OBJ_FLAG_CLICKABLE);
+    progSegMetas[i]=label(row,"",&font_cn_14,DIM);
+    lv_obj_set_flex_grow(progSegMetas[i],1);
+    lv_obj_clear_flag(progSegMetas[i],LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t*ar=label(row,">",&lv_font_montserrat_14,DIM);
+    lv_obj_clear_flag(ar,LV_OBJ_FLAG_CLICKABLE);
+    progSegRows[i]=row;
+    lv_obj_add_event_cb(row,[](lv_event_t*e){ audioClick();
+      if(programActive()&&S.progRecipe==PG.curRecipe) return; // running recipe is read-only
+      openProgSegEditor((int)(intptr_t)lv_event_get_user_data(e));
+    },LV_EVENT_CLICKED,(void*)(intptr_t)i);
+  }
+  groupTitle(sc,"程序设置");
+  g_segCountTmp=PG.recipes[PG.curRecipe].segCount;
+  addStepper(sc,"段数",{nullptr,nullptr,nullptr,&g_segCountTmp,1,1,16,nullptr,"%.0f"});
+  g_waitTmp=PG.waitEnable?1:0; g_resumeTmp=PG.resumeEnable?1:0;
+  { Stepper st{nullptr,nullptr,nullptr,&g_waitTmp,1,0,1,nullptr,"%.0f"};
+    static const char* const onOffW[]={"关","开"}; st.map=onOffW;
+    addStepper(sc,"等待带",st); }
+  addStepper(sc,"等待带宽 ℃",{&PG.waitBand,nullptr,nullptr,nullptr,0.5f,0.5f,50,nullptr,"%.1f"});
+  { Stepper st{nullptr,nullptr,nullptr,&g_resumeTmp,1,0,1,nullptr,"%.0f"};
+    static const char* const onOffR[]={"关","开"}; st.map=onOffR;
+    addStepper(sc,"断电恢复",st); }
+  // bottom control bar: 启动 primary (double width), 停止 red
+  lv_obj_t*crow=lv_obj_create(pg);
+  lv_obj_set_width(crow,lv_pct(100)); lv_obj_set_height(crow,42);
+  lv_obj_set_flex_flow(crow,LV_FLEX_FLOW_ROW);
+  lv_obj_set_style_pad_column(crow,8,0);
+  lv_obj_set_style_bg_opa(crow,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(crow,0,0);
+  lv_obj_set_style_pad_all(crow,0,0); lv_obj_clear_flag(crow,LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(crow,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+  lv_obj_set_flex_grow(progCtlBtn(crow,"启动",PROG_CMD_START,true),2);
+  progCtlBtn(crow,"暂停",PROG_CMD_PAUSE,false);
+  progCtlBtn(crow,"继续",PROG_CMD_RESUME,false);
+  progCtlBtn(crow,"跳段",PROG_CMD_SKIP,false);
+  progCtlBtn(crow,"停止",PROG_CMD_STOP,false,true);
+  progSegRowsRefresh();
+}
+static void progUiTick(){
+  // tmp sync (segCount follows selected recipe; wait/resume -> PG)
+  { static int pSeg=-1,pWait=-1,pRes=-1; static float pBand=-1;
+    if(pSeg<0){ pSeg=g_segCountTmp; pWait=g_waitTmp; pRes=g_resumeTmp; pBand=PG.waitBand; }
+    if(g_segCountTmp!=pSeg){ pSeg=g_segCountTmp;
+      PG.recipes[PG.curRecipe].segCount=g_segCountTmp; programSave(); }
+    else { g_segCountTmp=PG.recipes[PG.curRecipe].segCount; pSeg=g_segCountTmp; }
+    if(g_waitTmp!=pWait){ pWait=g_waitTmp; PG.waitEnable=g_waitTmp!=0; programSave(); }
+    else { g_waitTmp=PG.waitEnable?1:0; pWait=g_waitTmp; }
+    if(g_resumeTmp!=pRes){ pRes=g_resumeTmp; PG.resumeEnable=g_resumeTmp!=0; programSave(); }
+    else { g_resumeTmp=PG.resumeEnable?1:0; pRes=g_resumeTmp; }
+    if(PG.waitBand!=pBand){ pBand=PG.waitBand; programSave(); } }
+  if(curPage!=2||!lblProgState) return;
+  char b[128];
+  int32_t barV=0;
+  if(S.progState==PROG_RUN||S.progState==PROG_PAUSE){
+    uint32_t rs=S.progSegRemainSec, ts=S.progTotalRemainSec;
+    setTextIfChanged(lblProgState,S.progState==PROG_PAUSE?"已暂停":"运行中");
+    setTextColorIfChanged(lblProgState,S.progState==PROG_PAUSE?ORANGE:GREEN);
+    snprintf(b,sizeof b,"第%d/%d段 · %s%s\n本段 %lu:%02lu · 总 %lu:%02lu",
+      S.progSeg+1,PG.recipes[S.progRecipe].segCount,
+      progTypeText(S.progSegType),S.progWaiting?" 等待到温":"",
+      (unsigned long)(rs/3600),(unsigned long)((rs/60)%60),
+      (unsigned long)(ts/3600),(unsigned long)((ts/60)%60));
+    uint32_t dur=(uint32_t)PG.recipes[S.progRecipe].segs[S.progSeg].durMin*60;
+    barV=dur?constrain((int32_t)(100-(int64_t)rs*100/dur),0,100):100;
+  } else if(S.progState==PROG_DONE){
+    setTextIfChanged(lblProgState,"已完成");
+    setTextColorIfChanged(lblProgState,PRIMARY);
+    snprintf(b,sizeof b,"输出已关");
+    barV=100;
+  } else {
+    setTextIfChanged(lblProgState,"未运行");
+    setTextColorIfChanged(lblProgState,TXT);
+    int tot=programTotalMin(PG.curRecipe);
+    snprintf(b,sizeof b,"共%d段\n总时长 %d:%02d",
+      PG.recipes[PG.curRecipe].segCount,tot/60,tot%60);
+  }
+  setTextIfChanged(lblProgDetail,b);
+  { static int32_t lastBar=-1;
+    if(barV!=lastBar){ lastBar=barV; lv_bar_set_value(barProgSeg,barV,LV_ANIM_OFF); } } // r12: no bar anim (continuous redraw+full push)
+  progSegRowsRefresh();
+}
+
 static void buildParams(lv_obj_t*pg){
   // v12 simplified product: end user sees setpoint + alarm limits only.
   // PID/autotune/calibration live in hidden engineering mode.
   colFlex(pg,PAGE_PAD,PAGE_GAP);
   lv_obj_t*phdr=pageHeader(pg,"参数设置",nullptr);
   lv_obj_t*title=lv_obj_get_child(phdr,0);
-  makeWarnPill(phdr,2);
+  makeWarnPill(phdr,3);
   addEngEntry(title);
   lv_obj_t*sc=scrollList(pg); paramSc=sc;
   groupTitle(sc,"温度");
   { Stepper st{&P.setpoint,nullptr,nullptr,nullptr,0.5f,-300,2000,nullptr,"%.1f"};
     st.loRef=&P.spMin; st.hiRef=&P.spMax; // v34: setpoint range is configurable
     addStepper(sc,"设定温度 ℃",st); }
-  addStepper(sc,"报警上限 ℃",{&P.alarmHi,nullptr,nullptr,nullptr,1,-50,450,nullptr,"%.1f"});
-  addStepper(sc,"报警下限 ℃",{&P.alarmLo,nullptr,nullptr,nullptr,1,-50,450,nullptr,"%.1f"});
+  { Stepper st{&P.alarmHi,nullptr,nullptr,nullptr,1,-100,900,nullptr,"%.1f"};
+    st.loRef=&P.alarmLo; st.loOfs=1.0f; addStepper(sc,"报警上限 ℃",st); } // cross-checked: no silent rewrite
+  { Stepper st{&P.alarmLo,nullptr,nullptr,nullptr,1,-100,900,nullptr,"%.1f"};
+    st.hiRef=&P.alarmHi; st.hiOfs=-1.0f; addStepper(sc,"报警下限 ℃",st); }
+  groupTitle(sc,"功能"); // r16: functional items live on 参数 page
   g_timerEnTmp=P.timerEnable?1:0;
   { Stepper st{nullptr,nullptr,nullptr,&g_timerEnTmp,1,0,1,nullptr,"%.0f"};
     static const char* const onOffT[]={"关","开"}; st.map=onOffT;
     addStepper(sc,"定时模式",st); } // v34: on -> home timer entry appears
+  // r16: program master switch moved from settings to 参数 功能 group;
+  // turning it on puts the 程序 entry on the home header (no nav tab)
+  g_progEnTmp=PG.enabled?1:0;
+  { Stepper st{nullptr,nullptr,nullptr,&g_progEnTmp,1,0,1,nullptr,"%.0f"};
+    static const char* const onOffP[]={"关","开"}; st.map=onOffP;
+    addStepper(sc,"程序段开关",st); }
   uint32_t engFrom=engMark(sc);
   lv_obj_t*es=sc;
   groupTitle(es,"工程模式 · PID 参数");
-  addStepper(es,"比例 P",{&P.kp,nullptr,nullptr,nullptr,0.5f,0,200,nullptr,"%.1f"});
-  addStepper(es,"积分 I",{&P.ki,nullptr,nullptr,nullptr,0.05f,0,10,nullptr,"%.2f"});
+  addStepper(es,"比例 P",{&P.kp,nullptr,nullptr,nullptr,0.1f,0,200,nullptr,"%.2f"}); // edit precision matches API: confirming must not silently round gains
+  addStepper(es,"积分 I",{&P.ki,nullptr,nullptr,nullptr,0.01f,0,10,nullptr,"%.3f"});
   addStepper(es,"微分 D",{&P.kd,nullptr,nullptr,nullptr,1,0,500,nullptr,"%.0f"});
   addStepper(es,"控制周期 秒",{nullptr,nullptr,&P.cycleSec,nullptr,1,2,60,nullptr,"%.0f"});
-  addStepper(es,"输出上限 %",{&P.outMax,nullptr,nullptr,nullptr,5,0,100,nullptr,"%.0f"});
+  { Stepper st{&P.outMax,nullptr,nullptr,nullptr,5,0,100,nullptr,"%.0f"};
+    st.loRef=&P.outMin; addStepper(es,"输出上限 %",st); }
+  { Stepper st{&P.outMin,nullptr,nullptr,nullptr,5,0,100,nullptr,"%.0f"};
+    st.hiRef=&P.outMax; addStepper(es,"输出下限 %",st); } // r7: was Modbus-only
+  g_coolingTmp=P.coolingMode?1:0;
+  { Stepper st{nullptr,nullptr,nullptr,&g_coolingTmp,1,0,1,nullptr,"%.0f"};
+    static const char* const heatCool[]={"加热","制冷"}; st.map=heatCool;
+    addStepper(es,"控制模式",st); } // r7: cooling was Modbus-only despite README claiming dual mode
   g_autoTuneTmp=0;
   { Stepper st{nullptr,nullptr,nullptr,&g_autoTuneTmp,1,0,1,nullptr,"%.0f"};
     static const char* const onOff[]={"关","开"}; st.map=onOff;
@@ -1222,7 +1745,7 @@ static void buildParams(lv_obj_t*pg){
 static void buildAlarm(lv_obj_t*pg){
   colFlex(pg,PAGE_PAD,PAGE_GAP);
   lv_obj_t*ahdr2=pageHeader(pg,"报警状态",nullptr);
-  makeWarnPill(ahdr2,3);
+  makeWarnPill(ahdr2,4);
   lv_obj_t*c=card(pg); lv_obj_set_width(c,lv_pct(100)); lv_obj_set_flex_grow(c,1);
   colFlex(c,CARD_PAD,8);
   lblAlarmState=label(c,"● 无报警",&font_cn_20,GREEN);
@@ -1239,7 +1762,7 @@ static void buildAlarm(lv_obj_t*pg){
 // 退出工程模式 row or automatically after 5 minutes.
 static void setEngMode(bool on){
   if(!on){
-    closeEditor(); // v21: an open editor must not outlive engineering mode
+    closeEditor(); closeChoice(); // v21/r7: editor AND choice picker must not outlive engineering mode
     // v28: return to top WHILE eng rows are still visible (content
     // tall, bounded scroll can reach 0), then hide + lock static.
     // v27 hid first / cleared SCROLLABLE first and could freeze a
@@ -1253,7 +1776,7 @@ static void setEngMode(bool on){
     else{ lv_obj_add_flag(engChildren[i],LV_OBJ_FLAG_HIDDEN);
           lv_obj_clear_flag(engChildren[i],LV_OBJ_FLAG_SNAPPABLE); }
   }
-  if(lblCommTitle) lv_label_set_text(lblCommTitle,on?"通讯设置 · 工程模式":"通讯设置");
+  if(lblCommTitle) lv_label_set_text(lblCommTitle,on?"系统设置 · 工程模式":"系统设置");
   applyListScrollMode(paramSc); applyListScrollMode(commSc);
   logListState(on?"eng-on":"eng-off",paramSc);
   logListState(on?"eng-on":"eng-off",commSc);
@@ -1305,7 +1828,7 @@ static void askEngMode(){
   lv_obj_move_foreground(engConfirm);
   animIn(engBox); // v34: dialog slides up into place
 }
-static void addInfoRow(lv_obj_t*parent,const char*name,const char*val){
+static lv_obj_t* addInfoRow(lv_obj_t*parent,const char*name,const char*val){
   // read-only row (version info): same list look, no editor, no arrow
   lv_obj_t*row=lv_obj_create(parent);
   lv_obj_set_width(row,lv_pct(100)); lv_obj_set_height(row,48);
@@ -1319,7 +1842,7 @@ static void addInfoRow(lv_obj_t*parent,const char*name,const char*val){
   lv_obj_set_style_pad_top(row,0,0); lv_obj_set_style_pad_bottom(row,0,0);
   lv_obj_clear_flag(row,LV_OBJ_FLAG_SCROLLABLE);
   label(row,name,&font_cn_16,TXT);
-  label(row,val,&font_cn_16,DIM); // v32: same size as stepper values
+  return label(row,val,&font_cn_16,DIM); // v32: same size as stepper values
 }
 static void buildComm(lv_obj_t*pg){
   colFlex(pg,PAGE_PAD,PAGE_GAP);
@@ -1330,9 +1853,9 @@ static void buildComm(lv_obj_t*pg){
   lv_obj_set_flex_align(hdr,LV_FLEX_ALIGN_SPACE_BETWEEN,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
   lv_obj_set_style_bg_opa(hdr,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(hdr,0,0);
   lv_obj_set_style_pad_all(hdr,0,0); lv_obj_clear_flag(hdr,LV_OBJ_FLAG_SCROLLABLE);
-  lblCommTitle=label(hdr,"通讯设置",&font_cn_20,TXT);
+  lblCommTitle=label(hdr,"系统设置",&font_cn_20,TXT);
   addEngEntry(lblCommTitle);
-  makeWarnPill(hdr,4);
+  makeWarnPill(hdr,5);
   lv_obj_t*ver=label(hdr,FW_VERSION_STR,&lv_font_montserrat_14,DIM);
   lv_obj_add_flag(ver,LV_OBJ_FLAG_CLICKABLE);
   lv_obj_set_ext_click_area(ver,14);
@@ -1375,13 +1898,29 @@ static void buildComm(lv_obj_t*pg){
   addStepper(es,"缩放除数",{nullptr,&scaleTmp,nullptr,nullptr,1,1,1000,nullptr,"%.0f"});
   addStepper(es,"轮询周期 毫秒",{nullptr,nullptr,&P.acqPollMs,nullptr,100,100,5000,nullptr,"%.0f"});
   addStepper(es,"超时 毫秒",{nullptr,nullptr,&P.acqTimeoutMs,nullptr,50,50,5000,nullptr,"%.0f"});
+  addStepper(es,"采集重发",{nullptr,nullptr,nullptr,&P.acqRetries,1,0,5,nullptr,"%.0f"});
   groupTitle(es,"工程模式 · 输出 485 IO模块");
   addStepper(es,"IO模块地址",{nullptr,nullptr,nullptr,&P.ioId,1,1,247,nullptr,"%.0f"});
   addStepper(es,"加热线圈地址",{nullptr,nullptr,&P.ioCoilAddr,nullptr,1,0,9999,nullptr,"%.0f"});
   addStepper(es,"报警线圈地址",{nullptr,nullptr,&P.ioAlarmAddr,nullptr,1,0,9999,nullptr,"%.0f"});
-  addStepper(es,"写功能码 5/6/15",{nullptr,nullptr,nullptr,&P.ioFunc,1,5,15,nullptr,"%.0f"});
+  { static uint8_t ioFuncTmp; ioFuncTmp=P.ioFunc==6?1:P.ioFunc==15?2:0;
+    Stepper st{nullptr,nullptr,nullptr,&ioFuncTmp,1,0,2,nullptr,"%.0f"};
+    static const char* const ioFuncMap[]={"5","6","15"}; st.map=ioFuncMap;
+    addStepper(es,"写功能码",st);
+    // tmp->P sync in uiTick via g_ioFuncTmp
+    g_ioFuncTmpPtr=&ioFuncTmp; }
   addActionRow(es,"退出工程模式",[](lv_event_t*){ setEngMode(false); });
   engCollect(sc,engFrom); // hidden by default
+  groupTitle(sc,"WiFi设置");
+  g_wifiEnTmp=P.wifiEnable?1:0;
+  { Stepper st{nullptr,nullptr,nullptr,&g_wifiEnTmp,1,0,1,nullptr,"%.0f"};
+    static const char* const onOffW[]={"关","开"}; st.map=onOffW;
+    addStepper(sc,"WiFi开关",st); } // r17: off = no AP/STA/Web/mDNS, radio down (no-wireless sites)
+  lblWifiState=addInfoRow(sc,"WiFi状态","--");
+  lblWifiIp=addInfoRow(sc,"IP","--");
+  lblWifiAp=addInfoRow(sc,"配网热点","--"); // r5: name+password visible on-device
+  lblWifiProv=addActionRow(sc,"WiFi配网",[](lv_event_t*){ audioClick();
+    if(netProvisioning()) netCancelProvisioning(); else netStartProvisioning(); }); // r17: label flips to 取消WiFi配网 while provisioning
   groupTitle(sc,"显示与系统");
   g_brightTmp=constrain((int32_t)lroundf(P.brightness*100.0f/255.0f),10,100);
   addStepper(sc,"屏幕亮度 %",{nullptr,&g_brightTmp,nullptr,nullptr,5,10,100,nullptr,"%.0f"});
@@ -1413,7 +1952,7 @@ static void buildComm(lv_obj_t*pg){
       lv_obj_set_style_radius(box,R_CARD,0);
       lv_obj_add_flag(box,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
       label(box,"恢复出厂设置？",&font_cn_20,TXT);
-      lv_obj_t*body=label(box,"全部参数将恢复默认值，\n设备将重新启动。",&font_cn_14,DIM);
+      lv_obj_t*body=label(box,"全部参数将恢复默认值，\n设备将重新启动。WiFi 与\n管理密码保留。",&font_cn_14,DIM);
       lv_obj_set_width(body,lv_pct(100)); lv_label_set_long_mode(body,LV_LABEL_LONG_WRAP);
       lv_obj_set_flex_grow(body,1);
       lv_obj_t*row=lv_obj_create(box);
@@ -1437,7 +1976,7 @@ static void buildComm(lv_obj_t*pg){
                           LV_EVENT_CLICKED,nullptr);
     }
     lv_obj_clear_flag(fc,LV_OBJ_FLAG_HIDDEN); lv_obj_move_foreground(fc);
-  });
+  },RED); // destructive action keeps the red label
   applyListScrollMode(sc); logListState("build",sc); // comm is tall, stays scrollable
 }
 void uiInit(){
@@ -1451,7 +1990,7 @@ void uiInit(){
   lv_obj_set_style_bg_opa(body,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(body,0,0);
   lv_obj_set_style_pad_all(body,0,0); lv_obj_clear_flag(body,LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(body,LV_OBJ_FLAG_OVERFLOW_VISIBLE); // v16: was clipping card shadows
-  for(int i=0;i<5;i++){
+  for(int i=0;i<6;i++){
     pages[i]=lv_obj_create(body);
     lv_obj_set_size(pages[i],lv_pct(100),lv_pct(100));
     lv_obj_set_style_bg_opa(pages[i],LV_OPA_TRANSP,0);
@@ -1460,8 +1999,8 @@ void uiInit(){
     lv_obj_clear_flag(pages[i],LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(pages[i],LV_OBJ_FLAG_OVERFLOW_VISIBLE); // v16
   }
-  buildHome(pages[0]); buildChart(pages[1]); buildParams(pages[2]);
-  buildAlarm(pages[3]); buildComm(pages[4]);
+  buildHome(pages[0]); buildChart(pages[1]); buildProgram(pages[2]);
+  buildParams(pages[3]); buildAlarm(pages[4]); buildComm(pages[5]);
   lv_obj_t*nav=lv_obj_create(scr);
   lv_obj_set_width(nav,lv_pct(100)); lv_obj_set_height(nav,52);
   lv_obj_set_flex_flow(nav,LV_FLEX_FLOW_ROW);
@@ -1471,14 +2010,14 @@ void uiInit(){
   lv_obj_set_style_bg_opa(nav,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(nav,0,0);
   lv_obj_clear_flag(nav,LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_add_flag(nav,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-  const char*names[5]={"主页","曲线","参数","报警","设置"};
+  const char*names[5]={"主页","曲线","参数","报警","设置"}; // r4: 程序页不在导航
   for(int i=0;i<5;i++){
     navBtns[i]=lv_btn_create(nav);
     lv_obj_set_flex_grow(navBtns[i],1); lv_obj_set_height(navBtns[i],lv_pct(100));
     raisedBtn(navBtns[i],ROW_PRESSED,
               PRESSED,LINE);
     lv_obj_set_style_radius(navBtns[i],20,0);
-    lv_obj_set_style_shadow_width(navBtns[i],4,0); // reach 4+1=5 < 6px nav pad
+    lv_obj_set_style_shadow_width(navBtns[i],2,0); // r12: blur 4->2 (reach 3 < 6px nav pad)
     lv_obj_set_style_shadow_ofs_x(navBtns[i],1,0);
     lv_obj_set_style_shadow_ofs_y(navBtns[i],1,0);
     lv_obj_t*t=label(navBtns[i],names[i],&font_cn_16,DIM); lv_obj_center(t);
@@ -1494,7 +2033,7 @@ void uiInit(){
     lv_obj_add_event_cb(navBtns[i],[](lv_event_t*e){
       audioClick();
       showPage((int)(intptr_t)lv_event_get_user_data(e));
-    },LV_EVENT_CLICKED,(void*)(intptr_t)i);
+    },LV_EVENT_CLICKED,(void*)(intptr_t)NAV_PAGES[i]);
   }
   // v34 active-tab indicator: small white pill inside the selected nav button
   navInd=lv_obj_create(nav);
@@ -1505,7 +2044,7 @@ void uiInit(){
   lv_obj_clear_flag(navInd,LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_clear_flag(navInd,LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_flag(navInd,LV_OBJ_FLAG_FLOATING); // absolute pos, out of the flex layout
-  lv_obj_set_pos(navInd,30,31);
+  lv_obj_set_pos(navInd,30,31); // r6: content-box coords, centred on tab 0 (see showPage)
   // ---- centred alarm modal (v13): compact 300x190 neumorphic dialog ----
   alarmModal=lv_obj_create(lv_layer_top());
   lv_obj_set_size(alarmModal,lv_pct(100),lv_pct(100));
@@ -1537,7 +2076,7 @@ void uiInit(){
   lv_obj_set_style_border_width(aicon,0,0);
   lv_obj_set_style_pad_all(aicon,0,0);
   lv_obj_set_style_shadow_color(aicon,SHADOW,0);
-  lv_obj_set_style_shadow_width(aicon,6,0);
+  lv_obj_set_style_shadow_width(aicon,4,0); // r12: blur 6->4
   lv_obj_set_style_shadow_opa(aicon,LV_OPA_60,0);
   lv_obj_set_style_shadow_ofs_x(aicon,2,0);
   lv_obj_set_style_shadow_ofs_y(aicon,2,0);
@@ -1563,12 +2102,18 @@ void uiInit(){
     // acknowledge: close dialog, keep fault record; home hint bar stays
     // visible while the fault persists (see uiTick)
     strncpy(ackedFaultMsg,curFaultMsg,sizeof(ackedFaultMsg)-1);
+    ackedFaultMask=curFaultMask; // r13: ack the whole current fault set
     alarmModalShown=false;
     animOutHide(alarmBox); // v34: slide the dialog out, then hide the overlay
     // title-bar warning pill stays until the fault clears
   },LV_EVENT_CLICKED,nullptr);
   lv_obj_add_flag(alarmModal,LV_OBJ_FLAG_HIDDEN);
   showPage(0);
+  // r16: pre-build every popup once at boot (hidden) so first open
+  // never pays object/style creation in the PSRAM pool
+  buildEditorOnce(); buildChoiceOnce(); buildEngConfirm();
+  openTimerScreen(); lv_obj_add_flag(timerOv,LV_OBJ_FLAG_HIDDEN);
+  openProgSegEditor(0); lv_obj_add_flag(progEditOv,LV_OBJ_FLAG_HIDDEN);
 }
 void uiTick(){
   // v31: scroll watchdog REMOVED. Official LVGL scroll/snap examples
@@ -1580,12 +2125,12 @@ void uiTick(){
   // Previously every tick forced tmp into P, silently reverting any
   // Modbus write to brightness/baud/format/sound/etc within 250 ms.
   static int32_t pBright,pScale,pSlaveBaud,pAcqBaud;
-  static int pOver,pSound,pBeep,pFmt;
+  static int pOver,pSound,pBeep,pFmt,pCool;
   static bool tmpInit=false;
   if(!tmpInit){ tmpInit=true; // seed from current tmp: no boot-time rewrite
     pBright=g_brightTmp; pScale=g_scaleTmp?*g_scaleTmp:0;
     pSlaveBaud=g_slaveBaudTmp; pAcqBaud=g_acqBaudTmp;
-    pOver=g_overCutTmp; pSound=g_soundTmp; pBeep=g_alarmBeepTmp; pFmt=g_formatTmp; }
+    pOver=g_overCutTmp; pSound=g_soundTmp; pBeep=g_alarmBeepTmp; pFmt=g_formatTmp; pCool=g_coolingTmp; }
   if(g_brightTmp!=pBright){ pBright=g_brightTmp;
     P.brightness=(uint8_t)constrain((int32_t)lroundf(g_brightTmp*255.0f/100.0f),16,255); paramsSave(); }
   else g_brightTmp=constrain((int32_t)lroundf(P.brightness*100.0f/255.0f),10,100), pBright=g_brightTmp;
@@ -1595,6 +2140,8 @@ void uiTick(){
   if(g_autoTuneTmp){ P.autoTuneReq=true; g_autoTuneTmp=0; }
   if(g_overCutTmp!=pOver){ pOver=g_overCutTmp; P.overTempCut=g_overCutTmp!=0; paramsSave(); }
   else { g_overCutTmp=P.overTempCut?1:0; pOver=g_overCutTmp; }
+  if(g_coolingTmp!=pCool){ pCool=g_coolingTmp; P.coolingMode=g_coolingTmp!=0; paramsSave(); }
+  else { g_coolingTmp=P.coolingMode?1:0; pCool=g_coolingTmp; }
   if(g_soundTmp!=pSound){ pSound=g_soundTmp; P.soundOn=g_soundTmp!=0; paramsSave(); }
   else { g_soundTmp=P.soundOn?1:0; pSound=g_soundTmp; }
   if(g_alarmBeepTmp!=pBeep){ pBeep=g_alarmBeepTmp; P.alarmBeep=g_alarmBeepTmp!=0; paramsSave(); }
@@ -1604,6 +2151,11 @@ void uiTick(){
     P.acqScaleDiv=g_formatTmp==1?100:(g_formatTmp==2||g_formatTmp==3?1:10);
     if(g_scaleTmp){ *g_scaleTmp=P.acqScaleDiv; pScale=*g_scaleTmp; } paramsSave(); }
   else { g_formatTmp=P.acqFormat; pFmt=g_formatTmp; }
+  if(g_ioFuncTmpPtr){ static int pIoF=-1;
+    if(pIoF<0) pIoF=*g_ioFuncTmpPtr;
+    if(*g_ioFuncTmpPtr!=pIoF){ pIoF=*g_ioFuncTmpPtr;
+      P.ioFunc=pIoF==1?6:pIoF==2?15:5; paramsSave(); }
+    else { *g_ioFuncTmpPtr=P.ioFunc==6?1:P.ioFunc==15?2:0; pIoF=*g_ioFuncTmpPtr; } }
   { static const uint32_t bauds[5]={9600,19200,38400,57600,115200};
     if(g_slaveBaudTmp!=pSlaveBaud){ pSlaveBaud=g_slaveBaudTmp; P.slaveBaud=bauds[constrain(g_slaveBaudTmp,0,4)]; paramsSave(); }
     else { g_slaveBaudTmp=P.slaveBaud==19200?1:P.slaveBaud==38400?2:P.slaveBaud==57600?3:P.slaveBaud==115200?4:0; pSlaveBaud=g_slaveBaudTmp; }
@@ -1616,6 +2168,19 @@ void uiTick(){
     if(g_timerEnTmp!=pTEn){ pTEn=g_timerEnTmp; P.timerEnable=g_timerEnTmp!=0; paramsSave();
       if(!P.timerEnable){ S.timerSetReq=0; if(timerOv) lv_obj_add_flag(timerOv,LV_OBJ_FLAG_HIDDEN); } }
     else { g_timerEnTmp=P.timerEnable?1:0; pTEn=g_timerEnTmp; } }
+  // r4 program master switch sync (settings row <-> PG.enabled, also
+  // picks up Web/Modbus flips); disabling stops a running program
+  { static int pPEn=-1;
+    if(pPEn<0) pPEn=g_progEnTmp;
+    if(g_progEnTmp!=pPEn){ pPEn=g_progEnTmp; programSetEnabled(g_progEnTmp!=0); }
+    else { g_progEnTmp=PG.enabled?1:0; pPEn=g_progEnTmp; } }
+  // r17 WiFi master switch sync: instant effect via netSetEnabled
+  { static int pWEn=-1;
+    if(pWEn<0) pWEn=g_wifiEnTmp;
+    if(g_wifiEnTmp!=pWEn){ pWEn=g_wifiEnTmp; netSetEnabled(g_wifiEnTmp!=0); }
+    else { g_wifiEnTmp=P.wifiEnable?1:0; pWEn=g_wifiEnTmp; } }
+  if(!PG.enabled && curPage==2) showPage(0); // entry gone: leave program page
+  progUiTick();
   // screen sleep by inactivity; a fault wakes the panel so the alarm
   // modal is actually seen instead of glowing behind a dark screen
   static bool wasFault=false;
@@ -1627,23 +2192,28 @@ void uiTick(){
   else displaySetBrightness(P.brightness);
   char buf[192];
   // PV display smoothing (exponential, ~1s time constant at 4Hz refresh)
-  if(S.sensorFault) pvShown=NAN; // v21: no stale temperature during fault
+  if(!S.sensorOk) pvShown=NAN; // v21: no stale temperature during fault; r5: IO-offline alone keeps PV visible
   else if(!isnan(S.pv)) pvShown=isnan(pvShown)?S.pv:pvShown+(S.pv-pvShown)*0.25f;
   // v34: home-page widgets are only updated while page 0 is visible.
   // On other pages the old unconditional updates invalidated hidden
   // widgets (bar animations / changing labels) and forced ~45 fps small
   // frames (4-6 ms lv + 15 ms full push) for nothing.
   if(curPage==0){
-  if(isnan(pvShown)) lv_label_set_text(lblPv,"--.-");
+  if(isnan(pvShown)) setTextIfChanged(lblPv,"--.-"); // unconditional set invalidated the card at 4 Hz during faults
   else { snprintf(buf,sizeof buf,"%.1f",pvShown); setTextIfChanged(lblPv,buf); }
-  setTextColorIfChanged(lblPv,S.sensorFault?RED:TXT);
-  snprintf(buf,sizeof buf,"%.1f",P.setpoint); setTextIfChanged(lblSp,buf);
+  setTextColorIfChanged(lblPv,!S.sensorOk?RED:TXT);
+  snprintf(buf,sizeof buf,"%.1f",programEffectiveSp()); setTextIfChanged(lblSp,buf);
   // progress across the alarm band (works for negative SP and cooling too)
   float span=P.alarmHi-P.alarmLo;
   float prog = (span>0&&!isnan(pvShown))? constrain((pvShown-P.alarmLo)/span*100,0,100):0;
   { static int32_t lastProg=-1; if((int32_t)prog!=lastProg){ lastProg=(int32_t)prog;
-    lv_bar_set_value(barProg,lastProg,LV_ANIM_ON); } }
-  if(S.sensorFault) snprintf(buf,sizeof buf,"传感器故障 · 检查采集模块");
+    lv_bar_set_value(barProg,lastProg,LV_ANIM_OFF); } } // r12: instant, uiTick 4Hz already smooths PV
+  if(programActive()){ uint32_t rs=S.progSegRemainSec;
+    snprintf(buf,sizeof buf,"程序 配方%d 第%d段 %s%s 剩余 %lu:%02lu",S.progRecipe+1,S.progSeg+1,
+      progTypeText(S.progSegType),S.progWaiting?" 等待到温":(S.progState==2?" 已暂停":""),
+      (unsigned long)(rs/3600),(unsigned long)((rs/60)%60)); }
+  else if(!S.sensorOk) snprintf(buf,sizeof buf,"传感器故障 · 检查采集模块");
+  else if(S.ioFault) snprintf(buf,sizeof buf,"IO模块离线 · 已关加热");
   else if(fabsf(S.pv-P.setpoint)<1) snprintf(buf,sizeof buf,"已稳定在设定温度附近");
   else snprintf(buf,sizeof buf,"%s · 还差 %.1f°C",
         S.pv<P.setpoint?"升温中":"降温中",fabsf(S.pv-P.setpoint));
@@ -1660,10 +2230,15 @@ void uiTick(){
       setTextIfChanged(tl,tb);
       setTextColorIfChanged(tl,sec>0?PRIMARY:DIM); }
     if(want!=tShown){ tShown=want; if(want) lv_obj_clear_flag(lblHomeTimer,LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(lblHomeTimer,LV_OBJ_FLAG_HIDDEN); } }
+  // r4 home program entry: visible only while the program switch is on
+  { static bool pShown=false; bool want=PG.enabled;
+    if(want){ lv_obj_t*pl=lv_obj_get_child(lblHomeProg,0);
+      setTextColorIfChanged(pl,programActive()?PRIMARY:DIM); }
+    if(want!=pShown){ pShown=want; if(want) lv_obj_clear_flag(lblHomeProg,LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag(lblHomeProg,LV_OBJ_FLAG_HIDDEN); } }
   snprintf(buf,sizeof buf,"%.0f",S.output); setTextIfChanged(lblOut,buf);
   { static int32_t lastOut=-1; int32_t ov=(int32_t)lroundf(constrain(S.output,0,100));
-    if(ov!=lastOut){ lastOut=ov; lv_bar_set_value(barOut,ov,LV_ANIM_ON); } }
-  setTextIfChanged(lblHeat,(S.alarmAny||S.faultCode)?"报警":(S.outOn?"加热中":(P.runEnable?"运行中":"已停止")));
+    if(ov!=lastOut){ lastOut=ov; lv_bar_set_value(barOut,ov,LV_ANIM_OFF); } } // r12: instant
+  setTextIfChanged(lblHeat,(S.alarmAny||S.faultCode)?"报警":(S.outOn?(P.coolingMode?"制冷中":"加热中"):(P.runEnable?"运行中":"已停止")));
   setTextColorIfChanged(lblHeat,(S.alarmAny||S.faultCode)?RED:(S.outOn?ORANGE:DIM));
   // v34 heater-element status dot (PV card header): orange while the heater
   // relay/SSR is actually energised (follows the 5 s PWM pulses), grey otherwise
@@ -1684,22 +2259,24 @@ void uiTick(){
                      "请检查加热与设定温度";
     char key[96]; snprintf(key,sizeof key,"%s|%s",title,msg);
     strncpy(curFaultMsg,key,sizeof(curFaultMsg)-1);
+    curFaultMask=(S.sensorFault?1:0)|(S.ioFault?2:0)|(S.alarmHi?4:0)|(S.alarmLo?8:0);
+    bool unacked=(curFaultMask & ~ackedFaultMask)!=0; // r13: new fault bit only
     char hint[64]; snprintf(hint,sizeof hint,"⚠ %s",title);
     setTextIfChanged(lblFault,hint);
     const char*shortT = S.faultCode==1?"⚠ 采集离线":
                         S.faultCode==2?"⚠ 传感器断线":
                         S.faultCode==3?"⚠ IO离线":
                         S.alarmHi?"⚠ 温度超上限":"⚠ 温度低于下限";
-    for(int i=0;i<5;i++) if(warnPills[i]){
+    for(int i=0;i<6;i++) if(warnPills[i]){
       setTextIfChanged(warnLbls[i],shortT);
       lv_obj_clear_flag(warnPills[i],LV_OBJ_FLAG_HIDDEN);
     }
     // v18 alarm beep: repeat every 3 s while the fault is unacked
     // (same grace/ack rules as the modal); 确认 silences it
     { static uint32_t lastBeep=0;
-      if(strcmp(key,ackedFaultMsg)!=0 && S.uptimeSec>=8 &&
+      if(unacked && S.uptimeSec>=8 &&
          lv_tick_elaps(lastBeep)>=3000){ lastBeep=lv_tick_get(); audioAlarm(); } }
-    if(!alarmModalShown && strcmp(key,ackedFaultMsg)!=0 && S.uptimeSec>=8){
+    if(!alarmModalShown && unacked && S.uptimeSec>=8){
       setTextIfChanged(lblAlarmModalTitle,title);
       setTextIfChanged(lblAlarmModalBody,msg);
       lv_obj_clear_flag(alarmModal,LV_OBJ_FLAG_HIDDEN);
@@ -1710,10 +2287,28 @@ void uiTick(){
     // v14: title-bar pill is the persistent warning; bottom banner retired
     lv_obj_add_flag(faultBanner,LV_OBJ_FLAG_HIDDEN);
   }else{
-    curFaultMsg[0]=0; ackedFaultMsg[0]=0; alarmModalShown=false;
+    // r5: keep the ack for 10 s after the fault clears -- a flaky
+    // 485 link flickering the fault used to re-pop the modal and
+    // re-beep on every recovery despite the user confirming.
+    static uint32_t faultClearTick=0;
+    if(curFaultMsg[0]) faultClearTick=lv_tick_get();
+    curFaultMsg[0]=0; curFaultMask=0;
+    if(lv_tick_elaps(faultClearTick)>10000){ ackedFaultMsg[0]=0; ackedFaultMask=0; }
+    alarmModalShown=false;
     lv_obj_add_flag(alarmModal,LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(faultBanner,LV_OBJ_FLAG_HIDDEN);
-    for(int i=0;i<5;i++) if(warnPills[i]) lv_obj_add_flag(warnPills[i],LV_OBJ_FLAG_HIDDEN);
+    for(int i=0;i<6;i++) if(warnPills[i]) lv_obj_add_flag(warnPills[i],LV_OBJ_FLAG_HIDDEN);
+  }
+  if(curPage==5 && lblWifiState){ // v1.34: live WiFi status/IP rows
+    setTextIfChanged(lblWifiState,netStatusText().c_str());
+    // r17: while provisioning show the AP gateway to open in the browser,
+    // even if STA is also connected (netIpText prefers the STA address)
+    setTextIfChanged(lblWifiIp,netApActive()?"192.168.4.1":netIpText().c_str());
+    if(lblWifiProv) setTextIfChanged(lblWifiProv,netProvisioning()?"取消WiFi配网":"WiFi配网");
+    if(lblWifiAp){ char ab[64];
+      if(netApActive()) snprintf(ab,sizeof ab,"%s / 12345678",netApName().c_str());
+      else snprintf(ab,sizeof ab,"--");
+      setTextIfChanged(lblWifiAp,ab); }
   }
   // engineering mode auto-hide after 5 minutes
   if(engMode && lv_tick_elaps(engEnterTick)>5*60*1000) setEngMode(false);
@@ -1733,39 +2328,41 @@ void uiTick(){
     lastFault=S.faultCode; lastAlarm=S.alarmAny;
     extern char* g_alarmHist; g_alarmHist=hist;
   }
-  setTextIfChanged(lblStatus,(S.alarmAny||S.faultCode)?"● 报警":(S.outOn?"● 加热中":(P.runEnable?"● 运行中":"● 已停止")));
+  setTextIfChanged(lblStatus,(S.alarmAny||S.faultCode)?"● 报警":(S.outOn?(P.coolingMode?"● 制冷中":"● 加热中"):(P.runEnable?"● 运行中":"● 已停止")));
   // v34 fix: stopped state used to fall through to GREEN (same as 运行中);
   // alarm=RED, heating=ORANGE, running=GREEN, stopped=DIM grey
   setTextColorIfChanged(lblStatus,(S.alarmAny||S.faultCode)?RED:(S.outOn?ORANGE:(P.runEnable?GREEN:DIM)));
   setTextIfChanged(lblAlarmState,(S.alarmAny||S.faultCode)?"● 报警":"● 无报警");
   setTextColorIfChanged(lblAlarmState,(S.alarmAny||S.faultCode)?RED:GREEN);
-  if(curPage==3){ // alarm detail text only matters while the alarm page is visible
+  if(curPage==4){ // alarm detail text only matters while the alarm page is visible
     snprintf(buf,sizeof buf,
       "传感器：%s\n报警上限：%.0f ℃%s\n报警下限：%.0f ℃%s\n\n故障时自动关加热。",
-      S.sensorFault?"故障":"无故障",P.alarmHi,S.alarmHi?"（已触发）":"",
+      !S.sensorOk?"故障":"无故障",P.alarmHi,S.alarmHi?"（已触发）":"",
       P.alarmLo,S.alarmLo?"（已触发）":"");
     char full[768]; snprintf(full,sizeof full,"%s\n\n故障记录\n%s",buf,g_alarmHist?g_alarmHist:"(无)");
     setTextIfChanged(lblAlarmDetail,full);
   }
   if(lblChartNow && curPage==1){ char cb[64];
-    if(isnan(S.pv)) snprintf(cb,sizeof cb,"设定 %.1f ℃",P.setpoint);
-    else snprintf(cb,sizeof cb,"当前 %.1f ℃ · 设定 %.1f ℃",S.pv,P.setpoint);
+    if(isnan(S.pv)) snprintf(cb,sizeof cb,"设定 %.1f ℃",programEffectiveSp());
+    else snprintf(cb,sizeof cb,"当前 %.1f ℃ · 设定 %.1f ℃",S.pv,programEffectiveSp());
     setTextIfChanged(lblChartNow,cb); }
   // chart data only changes when a new history sample is pushed (1/5 s)
   // or the setpoint moves -- refreshing at 1 Hz redrew the full chart 4 of
   // 5 times for nothing (14-27 ms each).
   static uint16_t lastHistShown=0xFFFF; static float lastChartSp=1e30f;
-  if(curPage==1 && (chartForce || S.histHead!=lastHistShown || P.setpoint!=lastChartSp)){
-    chartForce=false; lastHistShown=S.histHead; lastChartSp=P.setpoint;
+  if(curPage==1 && (chartForce || S.histHead!=lastHistShown || fabsf(programEffectiveSp()-lastChartSp)>0.5f)){
+    chartForce=false; lastHistShown=S.histHead; lastChartSp=programEffectiveSp();
     // v17 adaptive range: round steps over 4 intervals (5 tick
     // labels), expands immediately when data leaves the range, but
     // shrinks/recentres at most every 30 s so the axis does not jitter
     // while temperature wobbles around a step boundary.
     float mn=1e9,mx=-1e9;
     for(int i=0;i<120;i++){ float v=S.history[(S.histHead+i*2)%240];
-      if(!isnan(v)){ mn=min(mn,v); mx=max(mx,v); } }
-    if(mn>mx){ mn=mx=P.setpoint; } // no samples yet: frame the setpoint
-    mn=min(mn,P.setpoint); mx=max(mx,P.setpoint);
+      if(!isnan(v)){ mn=min(mn,v); mx=max(mx,v); }
+      float sv=S.spHistory[(S.histHead+i*2)%240];
+      if(!isnan(sv)){ mn=min(mn,sv); mx=max(mx,sv); } }
+    if(mn>mx){ mn=mx=programEffectiveSp(); }
+    mn=min(mn,programEffectiveSp()); mx=max(mx,programEffectiveSp());
     float margin=max(2.0f,(mx-mn)*0.05f); mn-=margin; mx+=margin;
     // step: whole degrees when zoomed in, multiples of 5 when wide;
     // axis anchored to a multiple of 5 so labels stay round numbers
@@ -1788,7 +2385,8 @@ void uiTick(){
     for(int i=0;i<120;i++){
       float v=S.history[(S.histHead+i*2)%240];
       lv_chart_set_value_by_id(chart,serPv,i,isnan(v)?LV_CHART_POINT_NONE:(int32_t)lroundf(v));
-      lv_chart_set_value_by_id(chart,serSp,i,(int32_t)lroundf(P.setpoint));
+      { float sv=S.spHistory[(S.histHead+i*2)%240];
+        lv_chart_set_value_by_id(chart,serSp,i,isnan(sv)?LV_CHART_POINT_NONE:(int32_t)lroundf(sv)); }
     }
     lv_chart_refresh(chart);
   }

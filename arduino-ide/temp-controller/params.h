@@ -7,7 +7,7 @@ struct Params {
   float outMin = 0.0f, outMax = 100.0f;     // %
   uint16_t cycleSec   = 5;       // time-proportioning period for SSR
   bool  coolingMode   = false;   // false=heating, true=cooling (reverse acting)
-  bool  runEnable     = true;
+  bool  runEnable     = false; // r7: default OFF, heater never auto-starts on first boot/factory reset
   bool  autoTuneReq   = false;
   float alarmHi = 90.0f, alarmLo = 5.0f;    // absolute alarms degC
   float devAlarm = 0.0f;                    // deprecated v34: deviation alarm removed; field kept for NVS layout compat
@@ -48,6 +48,7 @@ struct Params {
   float    spMin = -50.0f;       // setpoint lower limit degC
   float    spMax = 200.0f;       // setpoint upper limit degC (range -300..2000)
   bool     timerEnable = false;  // v34 stop-timer mode switch (appended: NVS prefix compat)
+  bool     wifiEnable = true;    // r17 WiFi master switch (appended: NVS prefix compat); default ON, OFF = no radio at all for no-wireless sites
 };
 extern Params P;
 void paramsLoad();

@@ -3,7 +3,8 @@
 #include "state.h"
 #include "board.h"
 #include "modbus_if.h"
-#include "audio.h" // audioConfirm(): notify when the stop timer fires
+#include "audio.h"
+#include "program.h" // audioConfirm(): notify when the stop timer fires
 #include <LGFX_ES3C35P.hpp> // lgfx::i2c: share touch bus (port1) safely
 
 // ---- Output stage via PCA9555 I2C expander (expansion board) ----
@@ -67,7 +68,8 @@ void controlInit(){
 static float integral = 0, prevPv = NAN, dPvFilt = 0;
 static uint32_t stopTimerEnd = 0; // v34 stop-timer deadline in millis (0 = inactive)
 static float pidCompute(float pv, float dt){
-  float err = P.coolingMode ? (pv - P.setpoint) : (P.setpoint - pv);
+  float sp = programEffectiveSp(); // program SP while ramp/soak runs
+  float err = P.coolingMode ? (pv - sp) : (sp - pv);
   // derivative on PV (no setpoint kick), low-pass filtered: raw dPv at
   // 100 ms tick with 0.1 C sensor resolution is mostly quantization noise
   float dPvRaw = isnan(prevPv) ? 0 : (pv - prevPv) / dt;
@@ -86,7 +88,8 @@ static float pidCompute(float pv, float dt){
 }
 // Bumpless transfer: preset integral so PID output starts at current output
 static void pidBumpless(float pv){
-  float err = P.coolingMode ? (pv - P.setpoint) : (P.setpoint - pv);
+  float sp = programEffectiveSp();
+  float err = P.coolingMode ? (pv - sp) : (sp - pv);
   integral = constrain(S.output - P.kp * err, -20.0f, 120.0f);
   prevPv = pv; dPvFilt = 0;
 }
@@ -96,6 +99,7 @@ static struct { bool active=false; int phase=0; float peakHi=-1e9, peakLo=1e9;
   uint32_t tCross=0, periodMs=0, tStart=0; int cycles=0; bool relayOn=false; } AT;
 static void autoTuneAbort(){ AT.active=false; S.autoTuning=false; }
 static void autoTuneTick(float pv){
+  if(P.outMax < 5.0f){ P.autoTuneReq=false; return; } // relay too small to measure
   if(P.autoTuneReq && !AT.active){
     AT = {}; AT.active = true; S.autoTuning = true; P.autoTuneReq = false;
     AT.tStart = millis();
@@ -118,7 +122,7 @@ static void autoTuneTick(float pv){
       float amp = (AT.peakHi - AT.peakLo) / 2.0f;
       float Pu = AT.periodMs / 1000.0f;
       if(amp > 0.1f && Pu > 2.0f && Pu < 3600.0f){
-        float Ku = 4.0f * 50.0f / (3.14159f * amp);     // relay amplitude 50%
+        float Ku = 4.0f * (P.outMax/2.0f) / (3.14159f * amp); // r7: relay swings 0..outMax, amplitude is outMax/2 (was fixed 50: Ku 5x too high at outMax=20)
         // clamp results: a bad tune must not leave unusable gains behind
         P.kp = constrain(0.6f * Ku, 0.1f, 200.0f);
         P.ki = constrain(P.kp / (0.5f * Pu), 0.001f, 10.0f);
@@ -155,7 +159,8 @@ void controlTick(){
       int32_t left=(int32_t)(stopTimerEnd-now);
       if(left<=0){
         stopTimerEnd=0; S.timerMinShown=0; S.timerSecShown=0;
-        if(P.runEnable){ P.runEnable=false; paramsSave(); audioConfirm(); }
+        if(programActive()) programRequest(PROG_CMD_STOP, -1); // stop timer stops the program too, not just the heater
+        if(P.runEnable){ P.runEnable=false; paramsSaveNow(); audioConfirm(); } // immediate: power cut must not resurrect heating after timer stop
       } else {
         S.timerMinShown=(uint16_t)((left+59999)/60000);
         S.timerSecShown=(uint32_t)((left+999)/1000);
@@ -164,13 +169,17 @@ void controlTick(){
   }
 
   bool pvValid = S.sensorOk && !isnan(S.pv);
+  programTick(dt, S.pv, pvValid && !S.ioFault); // ramp/soak engine -> S.progSp (clock freezes on sensor/IO fault)
   // Alarms (absolute + sensor/IO fault); v34: deviation alarm removed
-  S.alarmHi = pvValid && S.pv >= P.alarmHi;
-  S.alarmLo = pvValid && S.pv <= P.alarmLo;
+  // 0.5 C hysteresis: PV hovering on the limit used to flap the
+  // alarm relay, modal popup, beeper and history log every sample.
+  S.alarmHi = pvValid && (S.alarmHi ? S.pv > P.alarmHi - 0.5f : S.pv >= P.alarmHi);
+  S.alarmLo = pvValid && (S.alarmLo ? S.pv < P.alarmLo + 0.5f : S.pv <= P.alarmLo);
   S.devAlarm = false; // deprecated (deviation alarm removed); kept for status-bit compat
   S.alarmAny = S.alarmHi || S.alarmLo || S.sensorFault || S.ioFault; // v21: IO offline is an alarm too (LED/coil16)
 
   if(!P.runEnable || !pvValid || S.ioFault){ // IO offline: output cannot execute, do not wind up
+    P.autoTuneReq = false; // a tune requested while stopped/faulted must not fire on the next start
     S.output = 0; integral = 0; prevPv = NAN;
     setOutputs(false, S.alarmAny);
     if(AT.active){ AT.active=false; S.autoTuning=false; }
@@ -179,11 +188,26 @@ void controlTick(){
   // v12 product simplification: fixed PID control, no manual/on-off
   // modes for the end user. Autotune (engineering mode only) still
   // overrides output while running, with bumpless return to PID.
+  if(S.autoTuneCancelReq){ S.autoTuneCancelReq=false; P.autoTuneReq=false;
+    if(AT.active){ autoTuneAbort(); pidBumpless(S.pv); } }
+  static bool prevCooling = P.coolingMode; // r7: mode flip = error sign flip; reset integral/derivative
+  if(prevCooling != P.coolingMode){ prevCooling = P.coolingMode; integral=0; prevPv=NAN; dPvFilt=0;
+    if(AT.active) autoTuneAbort(); }
   static bool prevTuning = false;
   if(prevTuning && !AT.active) pidBumpless(S.pv);
   prevTuning = AT.active;
   if(P.overTempCut && ((S.alarmHi && !P.coolingMode) || (S.alarmLo && P.coolingMode))){
-    S.output=0; integral=0; if(AT.active) autoTuneAbort();
+    S.output=0; integral=0; prevPv=S.pv; dPvFilt=0; // r7: no derivative kick when the cut releases
+    P.autoTuneReq=false; // queued tune must not fire when temperature falls back
+    if(AT.active) autoTuneAbort();
+  }
+  else if(programActive()){
+    // Autotune and program are mutually exclusive: drop a queued
+    // request and abort a running tune, otherwise it would resume
+    // unexpectedly when the program ends (stale peaks/period).
+    if(P.autoTuneReq) P.autoTuneReq=false;
+    if(AT.active) autoTuneAbort();
+    S.output = pidCompute(S.pv, dt);
   }
   else if(AT.active || P.autoTuneReq) autoTuneTick(S.pv);
   else S.output = pidCompute(S.pv, dt);
@@ -196,8 +220,9 @@ void controlTick(){
   static uint32_t curCycle = 0xFFFFFFFF, pulseMs = 0;
   static float carryMs = 0;
   uint32_t cycIdx = now / cycMs;
+  static float latchedOut = 0;
   if(cycIdx != curCycle){
-    curCycle = cycIdx;
+    curCycle = cycIdx; latchedOut = S.output;
     float wantMs = cycMs * constrain(S.output,0,100) / 100.0f + carryMs;
     if(wantMs >= cycMs - 250) { pulseMs = cycMs; carryMs = wantMs - cycMs; }
     else if(wantMs >= 250)    { pulseMs = (uint32_t)wantMs; carryMs = 0; }
@@ -208,6 +233,9 @@ void controlTick(){
   // v21 SAFETY: pulseMs is latched at cycle start; if output was forced
   // to 0 mid-cycle (over-temp cut, autotune relay off, PID saturated low)
   // the heater must stop NOW, not at pulse/cycle end (up to 60 s late).
+  // r7: output dropped mid-cycle (not just to 0): truncate the latched
+  // pulse now instead of heating to its original end (up to ~60 s late)
+  if(S.output < latchedOut - 1.0f && (now % cycMs) < pulseMs) pulseMs = now % cycMs;
   bool ssr = S.output > 0 && (now % cycMs) < pulseMs;
   setOutputs(ssr, S.alarmAny);
 }

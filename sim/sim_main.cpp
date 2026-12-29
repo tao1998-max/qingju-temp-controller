@@ -7,11 +7,30 @@
 #include "state.h"
 #include "ui.h"
 #include "display.h"
+#include "program.h"
 #include <Arduino.h>
 EspClass ESP;
-Params P; State S;
-void paramsLoad(){} void paramsSave(){} void paramsSaveNow(){} void paramsFactoryReset(){}
+Params P; State S; ProgStore PG;
+void programInit(){ PG=ProgStore(); auto&r=PG.recipes[0]; r.segCount=4;
+  r.segs[0]={60,30}; r.segs[1]={60,30}; r.segs[2]={100,30}; r.segs[3]={100,60};
+  PG.enabled=false; // r4: master switch default OFF
+  S.progState=0; S.progRecipe=0; S.progSeg=1; S.progSp=60; S.progSegType=0;
+  S.progSegRemainSec=754; S.progTotalRemainSec=754+5400; }
+void programSave(){} void programValidate(){}
+float programEffectiveSp(){ return (S.progState==1||S.progState==2)?S.progSp:P.setpoint; }
+bool programActive(){ return S.progState==1||S.progState==2; }
+void programTick(float,float,bool){}
+void programRequest(int8_t,int8_t){}
+void programSetEnabled(bool on){ PG.enabled=on; if(!on) S.progState=0; }
+int programTotalMin(int){ return 150; }
+float programSegStartTemp(int,int){ return 60; }
+void paramsLoad(){} void paramsSave(){} void paramsSaveNow(){} void paramsFactoryReset(){} void paramsValidate(){}
 void displayInit(){} void displaySetBrightness(uint8_t){}
+static bool simProv=false;
+void netInit(){} void netStartProvisioning(){simProv=true;} void netCancelProvisioning(){simProv=false;}
+bool netProvisioning(){return simProv;} bool netStaConnected(){return P.wifiEnable;} bool netApActive(){return simProv;}
+bool netWifiEnabled(){return P.wifiEnable;} void netSetEnabled(bool on){P.wifiEnable=on; printf("wifi switch -> %d\n",on?1:0);}
+String netStatusText(){return !P.wifiEnable?"已关":simProv?"配网中":"已连接";} String netIpText(){return P.wifiEnable?"192.168.1.88":"--";} String netApName(){return "QingJu-Temp-1234";}
 void audioInit(){} void audioBoot(){} void audioClick(){} void audioConfirm(){} void audioAlarm(){} bool audioReady(){return true;}
 static uint32_t tick_ms=0;
 extern "C" uint32_t sim_millis(void){ return tick_ms; }
@@ -66,7 +85,7 @@ int main(){
   S.pv=186.5f; S.pvRaw=186.5f; S.sensorOk=true; S.sensorFault=false;
   S.output=72; S.outOn=true; S.faultCode=0; S.acqOkCnt=12345; S.acqErrCnt=3; S.uptimeSec=3600;
   for(int i=0;i<240;i++){ float t=i/239.0f; S.history[i]=60+126.5f/(1+expf(-(t-0.45f)*8)); }
-  S.histHead=0;
+  S.histHead=0; for(int i=0;i<240;i++) S.spHistory[i]=60+(i>120?40.0f*(i-120)/120:0);
   lv_init();
   lv_display_t*disp=lv_display_create(480,320);
   static uint8_t buf[480*48*2]; // v16: PARTIAL band like device, catches shadow dirty-area clipping
@@ -74,18 +93,50 @@ int main(){
   lv_display_set_flush_cb(disp,flush);
   indev=lv_indev_create(); lv_indev_set_type(indev,LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(indev,read_cb);
-  uiInit();
+  programInit(); uiInit();
   for(int i=0;i<8;i++){ uiTick(); pump(300); } // PV smoothing settle
   save("/tmp/sim-home.ppm");
+  // v36 timer screen: enable 定时模式, seed 1:30 remaining, open via header entry
+  P.timerEnable=1; S.timerMinShown=90; S.timerSecShown=5400;
+  for(int i=0;i<4;i++){ uiTick(); pump(200); }
+  save("/tmp/sim-home-timer.ppm");
+  click(170,27); pump(500); save("/tmp/sim-timer.ppm");
+  click(240,298); pump(400); // cancel-ish bottom area back to home nav zone
   // v19: setpoint card whole-area touch (header text / value / corner)
   click(330,72); pump(400); save("/tmp/sim-sp-touch-hdr.ppm"); click(60,298); pump(400);
   click(360,102); pump(400); save("/tmp/sim-sp-touch-val.ppm"); click(60,298); pump(400);
   click(455,60); pump(400); save("/tmp/sim-sp-touch-corner.ppm"); click(60,298); pump(400);
   uiTick(); pump(400);
-  click(144,294); uiTick(); pump(400); save("/tmp/sim-curve.ppm");
-  click(240,294); uiTick(); pump(400); save("/tmp/sim-param-top.ppm");
+  click(148,294); uiTick(); pump(400); save("/tmp/sim-curve.ppm");
+  // r16: program switch default OFF -> home has no entry, nav is 5 tabs.
+  // Turn it on in 参数 功能 group (scroll to 程序段开关, open chooser, pick 开).
+  P.timerEnable=0; S.timerSecShown=0;
+  click(56,294); uiTick(); pump(400); save("/tmp/sim-home-prog-off.ppm");
+  click(240,294); uiTick(); pump(500); drag(240,230,90); uiTick(); pump(400);
+  save("/tmp/sim-param-prog-switch.ppm");
+  click(240,140); pump(500); save("/tmp/sim-prog-switch-choice.ppm");
+  click(310,155); uiTick(); pump(500); // 开
+  printf("prog enabled after param switch: %d\n", PG.enabled?1:0);
+  click(56,294); uiTick(); pump(400); save("/tmp/sim-home-prog-on.ppm");
+  // running state for the redesigned program page, enter via home entry
+  P.setpoint=25; S.pv=59.5f; // room-temp start: seg1 ramp, seg2 soak
+  S.progState=1; S.progSeg=1; S.progSp=60; S.progSegRemainSec=754; S.progTotalRemainSec=6254;
+  click(140,27); uiTick(); pump(500); save("/tmp/sim-program.ppm");
+  click(320,174); pump(500); save("/tmp/sim-program-segedit.ppm");
+  click(125,292); pump(400); // editor cancel
+  drag(320,190,90); uiTick(); pump(400); save("/tmp/sim-program-scroll.ppm");
+  // r16: switch back OFF in 参数 -> home entry hides again
+  P.setpoint=200; S.pv=186.5f;
+  click(56,294); uiTick(); pump(400);
+  click(240,294); uiTick(); pump(500); // list keeps scroll offset: 程序段开关 row still at y~140
+  click(240,140); pump(500); click(165,155); uiTick(); pump(500); // 关
+  printf("prog enabled after switch off: %d\n", PG.enabled?1:0);
+  click(56,294); uiTick(); pump(400); save("/tmp/sim-home-prog-off2.ppm");
+  click(240,294); uiTick(); pump(400);
+  drag(240,90,230); drag(240,90,230); uiTick(); pump(400); // back to top for keypad test
+  save("/tmp/sim-param-top.ppm");
   { static uint16_t before[480*320]; memcpy(before,fb,sizeof fb);
-    click(200,92); pump(500); save("/tmp/sim-keypad.ppm");
+    click(200,125); pump(500); save("/tmp/sim-keypad.ppm");
     click(60,298); pump(400); uiTick(); pump(400);
     save("/tmp/sim-param-after-keypad.ppm");
     int diff=0,firstRow=-1,lastRow=-1;
@@ -93,8 +144,13 @@ int main(){
     printf("param keypad-cancel diff px=%d rows %d..%d\n",diff,firstRow,lastRow);
   }
   drag(240,230,90); uiTick(); pump(400); save("/tmp/sim-param-scroll.ppm");
-  click(336,294); uiTick(); pump(400); save("/tmp/sim-alarm.ppm");
-  click(432,294); uiTick(); pump(400); save("/tmp/sim-comm.ppm");
+  click(332,294); uiTick(); pump(400); save("/tmp/sim-alarm.ppm");
+  click(424,294); uiTick(); pump(400); save("/tmp/sim-comm.ppm");
+  drag(240,230,110); uiTick(); pump(400); save("/tmp/sim-comm-wifi.ppm"); // r17 WiFi开关 row
+  drag(240,230,185); uiTick(); pump(400); save("/tmp/sim-comm-wifi2.ppm"); // r17 WiFi配网 normal colour (was red)
+  click(240,150); uiTick(); pump(400); save("/tmp/sim-comm-wifi3.ppm"); // r17 tap WiFi配网 -> 配网中/热点/192.168.4.1/取消WiFi配网
+  printf("sim provisioning after tap: %d\n", simProv?1:0);
+  drag(240,150,230); uiTick(); pump(400); save("/tmp/sim-comm-wifi4.ppm"); // scroll up: status rows while provisioning
   drag(240,230,120); uiTick(); pump(400); save("/tmp/sim-comm-sound.ppm"); // v18 sound rows
   drag(240,230,90); uiTick(); pump(400); save("/tmp/sim-comm-about.ppm"); // v18 about rows
   drag(240,90,230); drag(240,90,230); drag(240,90,230); uiTick(); pump(400);
@@ -115,9 +171,9 @@ int main(){
   pressHold(240,92,"/tmp/sim-press-row.ppm"); // opens keypad on release
   pump(400); pressHold(180,190,"/tmp/sim-press-key.ppm");
   click(60,298); pump(400);
-  click(48,294); uiTick(); pump(400);
+  click(56,294); uiTick(); pump(400);
   pressHold(372,238,"/tmp/sim-press-start.ppm");
-  click(432,294); uiTick(); pump(400);
+  click(424,294); uiTick(); pump(400);
   // engineering mode: tap version label 5x -> confirm -> section visible
   for(int i=0;i<5;i++) click(452,24);
   pump(400); save("/tmp/sim-eng-confirm.ppm");
@@ -125,10 +181,10 @@ int main(){
   click(240,294); uiTick(); pump(400); save("/tmp/sim-param-eng.ppm");
   drag(240,230,90); drag(240,230,90); drag(240,230,90); uiTick(); pump(400); save("/tmp/sim-param-eng-bottom.ppm");
   click(120,70); uiTick(); pump(600); save("/tmp/sim-param-after-exit.ppm");
-  click(432,294); uiTick(); pump(400); save("/tmp/sim-comm-after-exit.ppm");
+  click(424,294); uiTick(); pump(400); save("/tmp/sim-comm-after-exit.ppm");
   // v26 long-scroll soak: 24 alternating flicks/drags on comm list,
   // rest must be row-aligned (snap), top band never half-occluded
-  click(432,294); uiTick(); pump(400);
+  click(424,294); uiTick(); pump(400);
   for(int i=0;i<12;i++){ flick(240,230,60); uiTick(); pump(300); flick(240,70,250); uiTick(); pump(300); }
   save("/tmp/sim-comm-longscroll.ppm");
   drag(240,200,150); uiTick(); pump(800); uiTick(); pump(400);
@@ -146,21 +202,21 @@ int main(){
   drag(240,230,60); flick(240,230,60); drag(240,60,230); uiTick(); pump(600); uiTick(); pump(400);
   save("/tmp/sim-param-static.ppm");
   // v27 eng-mode params: tall list, long scroll + flick back to top
-  click(432,294); uiTick(); pump(400);
+  click(424,294); uiTick(); pump(400);
   for(int i=0;i<5;i++) click(452,24);
   pump(400); click(330,214); uiTick(); pump(400);
   click(240,294); uiTick(); pump(400);
   for(int i=0;i<8;i++){ flick(240,230,60); uiTick(); pump(300); }
   flick(240,70,250); flick(240,70,250); flick(240,70,250); uiTick(); pump(600); uiTick(); pump(400);
   save("/tmp/sim-param-eng-longscroll.ppm");
-  click(432,294); uiTick(); pump(400);
+  click(424,294); uiTick(); pump(400);
   for(int i=0;i<5;i++) click(452,24); // already eng: no-op confirm guard
   pump(300);
-  click(48,294); uiTick(); pump(400);
+  click(56,294); uiTick(); pump(400);
   S.faultCode=3; S.sensorFault=true; S.outOn=false; S.output=0;
   uiTick(); pump(400); save("/tmp/sim-fault.ppm"); // centred alarm modal
   click(240,220); uiTick(); pump(400); save("/tmp/sim-fault-ack.ppm"); // acked: title-bar pill
-  click(144,294); uiTick(); pump(400); save("/tmp/sim-fault-curve.ppm");
-  click(432,294); uiTick(); pump(400); save("/tmp/sim-fault-comm.ppm");
+  click(148,294); uiTick(); pump(400); save("/tmp/sim-fault-curve.ppm");
+  click(424,294); uiTick(); pump(400); save("/tmp/sim-fault-comm.ppm");
   return 0;
 }

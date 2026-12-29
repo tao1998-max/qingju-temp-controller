@@ -1,0 +1,325 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>青桔温控后台</title>
+<style>
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:#2E3A47;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;padding:18px 14px 36px;background:linear-gradient(160deg,#EDF1F6,#DFE5ED 55%,#D8DFE9)}
+.wrap{max-width:940px;margin:auto}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:2px 2px 14px}
+h1{font-size:25px;margin:0;letter-spacing:.5px}h1 small{color:#7A8794;font-size:13px;font-weight:400}
+nav{position:sticky;top:10px;z-index:5;display:flex;gap:8px;overflow-x:auto;padding:8px;margin-bottom:18px;background:rgba(232,236,242,.92);backdrop-filter:blur(8px);border:1px solid #fff;border-radius:18px;box-shadow:6px 6px 14px #B4BCC8,-6px -6px 14px #fff;scrollbar-width:none}
+nav a{flex:0 0 auto;color:#2E3A47;text-decoration:none;padding:9px 16px;border-radius:999px;background:#D9DFE8;font-size:14px;box-shadow:inset 2px 2px 5px #BFC8D4,inset -2px -2px 5px #fff;transition:.15s}
+nav a:active,nav a.on{background:#3B82F6;color:#fff;box-shadow:3px 3px 8px #A9B6C6}
+.card{background:#E8ECF2;border:1px solid #fff;border-radius:22px;box-shadow:7px 7px 16px #B4BCC8,-7px -7px 16px #fff;padding:20px;margin-bottom:18px;scroll-margin-top:84px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px}
+.grid>div{background:#E2E7EF;border-radius:16px;padding:14px 16px;box-shadow:inset 3px 3px 7px #C2CAD6,inset -3px -3px 7px #fff}
+.big{font-size:50px;font-weight:780;line-height:1.05;letter-spacing:-1px}.unit{color:#7A8794;font-size:16px;letter-spacing:0}
+.lbl{color:#7A8794;font-size:13px;margin-top:3px}.val{font-size:27px;font-weight:680}
+.orange{color:#F97316}.blue{color:#3B82F6}.red{color:#DC2626}.green{color:#16A34A}
+button{background:linear-gradient(145deg,#4A8DFF,#2F6FE4);color:#fff;border:0;border-radius:14px;padding:11px 18px;font-size:15px;cursor:pointer;box-shadow:3px 3px 9px #A9B6C6,-2px -2px 6px #fff;min-height:46px;transition:.12s}
+button:active{transform:translateY(1px);box-shadow:inset 2px 2px 6px #0003}button:disabled{opacity:.45;cursor:not-allowed}
+button.ghost{background:#E8ECF2;color:#2E3A47;border:1px solid #fff;box-shadow:3px 3px 8px #B4BCC8,-3px -3px 8px #fff}
+button.danger{background:linear-gradient(145deg,#E5484D,#C81E1E)}
+input,select{background:#DCE2EB;border:1px solid #fff;border-radius:12px;padding:10px 12px;font-size:16px;width:100%;color:#2E3A47;min-height:46px;box-shadow:inset 3px 3px 6px #C2CAD6,inset -3px -3px 6px #fff}
+input:focus,select:focus{outline:2px solid #3B82F6;outline-offset:1px}input:disabled,select:disabled{opacity:.55}
+.row{display:grid;grid-template-columns:1fr 160px;gap:12px;align-items:center;margin:10px 0}
+.row .hint{grid-column:1/-1;color:#7A8794;font-size:12px;margin-top:-4px}
+h2{font-size:18px;margin:2px 0 14px;display:flex;align-items:center;gap:9px}
+h2:before{content:"";width:5px;height:20px;border-radius:3px;background:#3B82F6;box-shadow:2px 2px 5px #B4BCC8}
+.dirty{color:#F97316;font-size:12px;font-weight:400}
+canvas{width:100%;height:200px;display:block;margin-top:14px;background:#E2E7EF;border-radius:16px;box-shadow:inset 3px 3px 7px #C2CAD6,inset -3px -3px 7px #fff;padding:6px}
+#msg{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#2E3A47;color:#fff;padding:12px 20px;border-radius:14px;display:none;z-index:20;max-width:92vw;text-align:center;box-shadow:0 10px 28px #0004}
+.pill{display:inline-block;padding:5px 13px;border-radius:999px;background:#D6DCE6;font-size:13px;box-shadow:inset 2px 2px 5px #BFC8D4,inset -2px -2px 5px #fff}
+.pill.ok{background:#DCFCE7;color:#166534}.pill.bad{background:#FEE2E2;color:#991B1B}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}.actions button{flex:1 1 150px}
+.tctl{display:flex;align-items:center;gap:6px;justify-content:flex-end}
+.tctl .tseg{width:58px;min-height:46px;padding:0 6px;font-size:24px;font-weight:700;font-variant-numeric:tabular-nums;text-align:center;border-radius:12px;background:#DCE2EB;color:#2E3A47;border:1px solid #fff;box-shadow:inset 3px 3px 6px #C2CAD6,inset -3px -3px 6px #fff;outline:none}
+.tctl .tseg:focus{background:#3B82F6;color:#fff;box-shadow:3px 3px 8px #A9B6C6,inset 0 0 0 2px #fff6}
+.tctl .tcolon{font-size:24px;font-weight:700;color:#7A8794}
+.tctl input:disabled{opacity:.5}
+@media(max-width:560px){.tctl .tseg{width:52px;font-size:21px}}
+.switch{display:flex;align-items:center;gap:10px;justify-content:flex-end}.switch input{width:54px;height:31px;accent-color:#3B82F6;min-height:0;box-shadow:none}
+input[type=range]{padding:0;accent-color:#3B82F6;box-shadow:none}.rangeWrap{display:grid;grid-template-columns:1fr 66px;gap:8px;align-items:center}
+progress{width:100%;height:14px;accent-color:#3B82F6}.legend{display:flex;gap:16px;color:#7A8794;font-size:13px;flex-wrap:wrap;margin-top:10px}
+.dot{display:inline-block;width:18px;height:4px;border-radius:2px;vertical-align:middle;margin-right:5px}
+.locked{opacity:.62}.segRow{display:grid;grid-template-columns:44px 1fr 128px;gap:10px;align-items:center;margin:8px 0}.segRow .segNo{color:#7A8794;font-size:14px}.foot{color:#7A8794;font-size:12px;text-align:center;margin-top:6px}
+@media(max-width:560px){body{padding:12px 10px 30px}.card{padding:15px;border-radius:19px}.big{font-size:42px}.val{font-size:23px}.grid{grid-template-columns:1fr 1fr;gap:10px}.grid>div{padding:12px}.row{grid-template-columns:1fr 128px}h1{font-size:21px}canvas{height:170px}}
+</style></head><body><div class="wrap">
+<header><h1>青桔温控 <small id="ver"></small></h1><span class="pill" id="wifi">连接中…</span><span class="pill" id="authPill">未登录</span></header>
+<nav><a href="#status">状态</a><a href="#progCard">程序</a><a href="#paramsCard">参数</a><a href="#wifiCard">WiFi</a><a href="#engCard">工程</a><a href="#otaCard">OTA</a><a href="#accountCard">账户</a></nav>
+
+<section class="card" id="status"><div class="grid">
+<div><div class="lbl">当前温度</div><div class="big" id="pv">--.-<span class="unit"> ℃</span></div><div class="lbl" id="delta"></div></div>
+<div><div class="lbl">设定温度</div><div class="val blue" id="sp">--</div><div class="lbl" id="alarmRange"></div></div>
+<div><div class="lbl">输出</div><div class="val orange" id="out">--</div><div class="lbl" id="timer"></div></div>
+<div><div class="lbl">状态</div><div class="val" id="st">--</div><div class="lbl" id="uptime"></div></div>
+</div><canvas id="cv"></canvas><div class="legend"><span><i class="dot" style="background:#F97316"></i>当前温度</span><span><i class="dot" style="background:#3B82F6"></i>设定温度</span><span>最近 20 分钟</span></div></section>
+
+<section class="card" id="accountCard"><h2>账户</h2><div id="loginBox">
+<div class="row"><input id="pw" type="password" autocomplete="current-password" placeholder="管理密码（默认 admin123）"><button id="loginBtn" onclick="login()">登录</button></div></div>
+<div id="accountBox" hidden>
+<div class="row"><input id="pw2" type="password" autocomplete="new-password" placeholder="新管理密码（至少 4 位）"><button class="ghost" onclick="chpw()">改密码</button></div>
+<div class="actions"><button class="ghost" onclick="logout()">退出登录</button></div></div>
+<div class="lbl">状态与曲线可直接查看；修改参数、配网、工程设置和 OTA 需要登录。</div></section>
+
+
+<section class="card" id="progCard"><h2>程序段（斜坡-保温） <span class="dirty" id="progDirty"></span></h2>
+<div class="row"><span>程序段开关</span><span class="switch"><input id="progEnabled" type="checkbox" onchange="progEnabledChanged()"></span></div>
+<div class="lbl" id="progState">未运行</div>
+<div class="row"><span>配方</span><select id="progRecipe" onchange="progRecipeChanged()">
+<option value="0">配方1</option><option value="1">配方2</option><option value="2">配方3</option><option value="3">配方4</option></select></div>
+<div class="row"><span>段数</span><input id="progSegCount" type="number" min="1" max="16" step="1" onchange="progRender()"></div>
+<canvas id="progCv" style="height:150px"></canvas>
+<div class="legend"><span><i class="dot" style="background:#3B82F6"></i>程序曲线预览（目标温度随时间）</span></div>
+<div id="progSegs" style="margin-top:12px"></div>
+<div class="row"><span>等待带（到温才切段）</span><span class="switch"><input id="progWait" type="checkbox"></span></div>
+<div class="row"><span>等待带宽 ℃</span><input id="progWaitBand" type="number" min="0.5" max="50" step="0.5"></div>
+<div class="row"><span>断电恢复</span><span class="switch"><input id="progResume" type="checkbox"></span></div>
+<div class="actions"><button onclick="progSave()">保存配方</button><button class="ghost" onclick="loadProgram(true)">重新读取</button></div>
+<div class="actions"><button onclick="progCmd('start')">启动</button><button class="ghost" onclick="progCmd('pause')">暂停</button><button class="ghost" onclick="progCmd('resume')">继续</button><button class="ghost" onclick="progCmd('skip')">跳段</button><button class="danger" onclick="progCmd('stop')">停止</button></div>
+<div class="lbl">每段：目标温度 + 时长（时:分）。设定值在段内线性升降到目标，保温段目标与上段相同。00:00 的段跳过。程序结束自动关输出。</div></section>
+<section class="card" id="paramsCard"><h2>参数 <span class="dirty" id="pDirty"></span></h2><div id="params"></div>
+<div class="actions"><button id="saveP" onclick="saveParams()">保存参数</button><button class="ghost" onclick="loadParams(true)">重新读取</button><button class="ghost" id="runBtn" onclick="toggleRun()">启停</button></div></section>
+
+<section class="card" id="wifiCard"><h2>WiFi 配网</h2>
+<div class="row"><select id="ssidSel"><option value="">先扫描或手动输入 SSID</option></select><button class="ghost" id="scanBtn" onclick="scan()">扫描</button></div>
+<div class="row"><input id="ssid" autocomplete="off" placeholder="SSID"><input id="wpass" type="password" autocomplete="off" placeholder="WiFi 密码"></div>
+<div class="actions"><button onclick="saveWifi()">保存并连接</button></div>
+<div class="lbl">保存后设备会连接新 WiFi；后台地址可能变化，请在设备设置页查看新 IP。</div></section>
+
+<section class="card" id="engCard"><h2>工程参数 <span class="dirty" id="eDirty"></span></h2><div id="eng"></div>
+<div class="actions"><button onclick="saveEng()">保存工程参数</button><button class="ghost" onclick="loadEng(true)">重新读取</button><button class="ghost" onclick="autoTune()">启动自整定</button></div>
+<div class="lbl">波特率 / 校验位改后重启生效。自整定期间请勿断电，并确保负载可安全升温。</div></section>
+
+<section class="card" id="otaCard"><h2>固件 OTA 升级</h2>
+<div class="row"><input id="fw" type="file" accept=".bin"><button id="otaBtn" onclick="ota()">上传升级</button></div>
+<progress id="otaProg" value="0" max="100" hidden></progress><div class="lbl" id="otaText">上传 app 固件（非 factory 整包）；升级后自动重启。</div></section>
+<div class="foot">青桔温控 · 局域网后台</div></div><div id="msg" role="status"></div>
+<script>
+const MOCK={"/api/status":{version:"v1.37.0",pv:59.5,sp:60,output:42,outOn:true,run:true,alarmHi:90,alarmLo:5,fault:0,alarmAny:false,timerSec:0,timerEnable:false,progState:1,progRecipe:0,progSeg:1,progSp:60,progSegRemainSec:754,progTotalRemainSec:6254,progSegType:0,progWaiting:false,progEnabled:true,delta:0.5,heap:120000,authed:true,uptime:3600,wifi:{connected:true,ssid:"HomeWiFi",ip:"192.168.1.88",rssi:-55,apName:"QingJu-Temp-1234"}},
+"/api/history":{pts:Array.from({length:120},(_,i)=>25+35/(1+Math.exp(-(i-50)/12)))},
+"/api/program":{state:1,recipe:0,seg:1,progSp:60,segRemainSec:754,totalRemainSec:6254,segType:0,waiting:false,enabled:true,curRecipe:0,waitEnable:false,waitBand:3,resumeEnable:true,recipes:[{segCount:4,segs:[{target:60,durMin:30},{target:60,durMin:30},{target:100,durMin:30},{target:100,durMin:60},...Array.from({length:12},()=>({target:60,durMin:0}))]},...Array.from({length:3},()=>({segCount:4,segs:Array.from({length:16},()=>({target:60,durMin:0}))}))]},
+"/api/params":{},"api/eng":{}};
+window.fetch=async(u,o)=>{const k=Object.keys(MOCK).find(k=>u.startsWith(k))||"/api/params";
+ return{ok:true,status:200,json:async()=>JSON.parse(JSON.stringify(MOCK[k]))}};
+</script>
+<script>
+const $=id=>document.getElementById(id);let authed=false,run=true,lastHist=null,lastStatus=null,pLoaded=false,eLoaded=false,loadedTimer=null;
+function msg(t,ms=2800){const m=$('msg');m.textContent=t;m.style.display='block';clearTimeout(m._t);m._t=setTimeout(()=>m.style.display='none',ms)}
+async function jget(u){const r=await fetch(u,{cache:'no-store'});if(!r.ok)throw new Error(r.status);return r.json()}
+async function jpost(u,o){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)});
+ if(r.status==401){setAuth(false);msg('登录已失效，请重新登录');throw new Error('auth')}
+ if(!r.ok){msg('操作失败');throw new Error(r.status)}return r.json()}
+function setAuth(v){authed=v;$('authPill').textContent=v?'已登录':'未登录';$('authPill').className='pill '+(v?'ok':'');
+ $('loginBox').hidden=v;$('accountBox').hidden=!v;
+ document.querySelectorAll('#progCard,#paramsCard,#wifiCard,#engCard,#otaCard').forEach(c=>c.classList.toggle('locked',!v));
+ document.querySelectorAll('#progCard input,#progCard select,#params input,#params select,#params .tctl input,#eng input,#eng select,#ssid,#wpass,#ssidSel,#fw').forEach(e=>e.disabled=!v);progApplyEnabled();
+ if(v&&!eLoaded)loadEng(false)}
+const FAULT={0:'',1:'采集模块离线',2:'传感器断线/超范围',3:'IO模块离线'};
+function fmtTimer(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+' 小时 ':'')+(h||m?m+' 分 ':'')+x+' 秒'}
+function fmtUp(s){if(s<60)return'运行 '+s+' 秒';if(s<3600)return'运行 '+Math.floor(s/60)+' 分钟';return'运行 '+(s/3600).toFixed(1)+' 小时'}
+async function status(){if(document.hidden)return;try{const s=await jget('/api/status');lastStatus=s;
+ $('ver').textContent=s.version;run=s.run;
+ const w=$('wifi');w.textContent=s.wifi.connected?('WiFi '+s.wifi.ssid+' · '+s.wifi.ip+' · '+s.wifi.rssi+'dBm'):('配网热点 '+s.wifi.apName+' · '+s.wifi.ip);
+ w.className='pill '+(s.wifi.connected?'ok':'bad');
+ $('pv').innerHTML=(s.pv==null?'--.-':s.pv.toFixed(1))+'<span class="unit"> ℃</span>';
+ $('delta').textContent=s.delta==null?'传感器无数据':(Math.abs(s.delta)<0.05?'已到达设定温度':(s.delta>0?'还差 '+s.delta.toFixed(1)+' ℃':'已高出 '+(-s.delta).toFixed(1)+' ℃'));
+ $('sp').textContent=s.sp.toFixed(1)+' ℃';$('alarmRange').textContent='报警 '+s.alarmLo.toFixed(0)+' ~ '+s.alarmHi.toFixed(0)+' ℃';
+ $('out').textContent=s.output+' %';$('timer').textContent=s.timerEnable?(s.timerSec>0?'定时剩余 '+fmtTimer(s.timerSec):'定时模式已开'):'';
+ const st=$('st');st.textContent=s.fault?(FAULT[s.fault]||'报警'):(s.outOn?'加热中':(s.run?'运行中':'已停止'));
+ st.className='val '+(s.fault?'red':s.outOn?'orange':s.run?'green':'');
+ $('uptime').textContent=fmtUp(s.uptime);
+ const PST=['未运行','运行中','已暂停','已完成'],PTY={'1':'升温','0':'保温','-1':'降温'};
+ if($('progState'))$('progState').textContent=!s.progEnabled?'程序段开关未打开（设备设置页或上方开关打开）':s.progState?(('配方'+(s.progRecipe+1)+' 第'+(s.progSeg+1)+'段 '+(PTY[s.progSegType]||'')+(s.progWaiting?' 等待到温':'')+' · 本段剩余 '+fmtTimer(s.progSegRemainSec)+' · 总剩余 '+fmtTimer(s.progTotalRemainSec)+' · ')+PST[s.progState]):'未运行';$('runBtn').textContent=s.run?'停止运行':'启动运行';$('runBtn').className=s.run?'danger':'';
+ if(s.authed!==authed)setAuth(s.authed);
+}catch(e){$('wifi').textContent='设备无响应';$('wifi').className='pill bad'}}
+function drawCurve(){const h=lastHist;if(!h)return;const c=$('cv'),dpr=devicePixelRatio||1;
+ const W=c.clientWidth,H=c.clientHeight;if(c.width!=W*dpr){c.width=W*dpr;c.height=H*dpr}
+ const x=c.getContext('2d');x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,H);
+ const pts=h.pts.filter(v=>v!=null);x.fillStyle='#7A8794';x.font='12px sans-serif';
+ if(!pts.length){x.fillText('暂无曲线数据',12,24);return}
+ let mn=Math.min(...pts,h.sp),mx=Math.max(...pts,h.sp);const m=Math.max(2,(mx-mn)*.12);mn-=m;mx+=m;
+ const L=42,R=8,T=12,B=24,Y=v=>T+(mx-v)/(mx-mn)*(H-T-B),X=i=>L+i/239*(W-L-R);
+ x.strokeStyle='#C9D2DD';x.lineWidth=1;x.fillStyle='#7A8794';
+ for(let i=0;i<=4;i++){const v=mn+(mx-mn)*i/4,y=Y(v);x.beginPath();x.moveTo(L,y);x.lineTo(W-R,y);x.stroke();x.fillText(v.toFixed(0),4,y+4)}
+ x.fillText('-20分',L,H-6);x.fillText('现在',W-34,H-6);
+ x.strokeStyle='#3B82F6';x.setLineDash([6,5]);x.beginPath();x.moveTo(L,Y(h.sp));x.lineTo(W-R,Y(h.sp));x.stroke();x.setLineDash([]);
+ x.strokeStyle='#F97316';x.lineWidth=2.5;x.lineJoin='round';x.beginPath();let started=false,last=null;
+ h.pts.forEach((v,i)=>{if(v==null){started=false;return}const px=X(i),py=Y(v);last=[px,py];
+  if(!started){x.moveTo(px,py);started=true}else x.lineTo(px,py)});x.stroke();
+ if(last){x.fillStyle='#F97316';x.beginPath();x.arc(last[0],last[1],4,0,7);x.fill()}}
+async function curve(){if(document.hidden)return;try{lastHist=await jget('/api/history');drawCurve()}catch(e){}}
+addEventListener('resize',drawCurve);
+const PDEF=[
+ ['setpoint','设定温度','℃','number',0.1],['alarmHi','报警上限','℃','number',0.1],['alarmLo','报警下限','℃','number',0.1],
+ ['brightness','屏幕亮度','%','range',1,10,100],['volume','音量','%','range',1,0,100],
+ ['soundOn','提示声音','','switch'],['alarmBeep','报警蜂鸣','','switch'],['timerEnable','定时模式','','switch'],
+ ['timer','定时停止','时:分（00:00=取消）','time'],['sleepMin','息屏时间','分钟（0=不息屏）','number',1,0,120]];
+const BAUD=[9600,19200,38400,57600,115200],PAR=['无校验','偶校验','奇校验'],FMT=['整数÷10','整数÷100','整数','浮点32','无符号÷10'],BO=['ABCD','CDAB','BADC','DCBA'];
+const EDEF=[
+ ['kp','比例 P','','number',0.01],['ki','积分 I','','number',0.001],['kd','微分 D','','number',1],
+ ['cycleSec','控制周期','秒','number',1,1,60],['outMax','输出上限','%','range',1,0,100],
+ ['spMin','设定下限','℃','number',1],['spMax','设定上限','℃','number',1],
+ ['sensorOffset','温度修正','℃','number',0.01],['filterK','滤波系数','0.05~1','number',0.01,0.05,1],
+ ['overTempCut','超温断电','','switch'],
+ ['slaveId','从站地址','','number',1,1,247],['slaveBaud','从站波特率','','select',BAUD],['slaveParity','从站校验','','select',PAR],
+ ['acqId','采集模块地址','','number',1,1,247],['acqBaud','采集波特率','','select',BAUD],['acqParity','采集校验','','select',PAR],
+ ['acqFunc','采集功能码','','select',[3,4]],['acqRegAddr','温度寄存器','','number',1,0,9999],
+ ['acqFormat','数据格式','','select',FMT],['acqByteOrder','字节序','','select',BO],
+ ['acqPollMs','轮询周期','ms','number',50,100,5000],['acqTimeoutMs','超时','ms','number',50,50,5000],['acqRetries','重试次数','','number',1,0,10],
+ ['ioId','IO模块地址','','number',1,1,247],['ioCoilAddr','加热线圈','','number',1,0,9999],
+ ['ioAlarmAddr','报警线圈','','number',1,0,9999],['ioFunc','IO写功能码','','select',[5,6,15]]];
+function field(def,prefix){const[k,label,unit,type,a,b,c]=def,id=prefix+'_'+k;
+ if(type=='switch')return `<div class="row"><span>${label}</span><span class="switch"><input id="${id}" type="checkbox" data-k="${k}"></span></div>`;
+ if(type=='select'){const opts=a.map((v,i)=>`<option value="${Array.isArray(PAR)&&a===PAR||a===FMT||a===BO?i:v}">${v}</option>`).join('');
+  return `<div class="row"><span>${label}</span><select id="${id}" data-k="${k}">${opts}</select></div>`}
+ if(type=='time')return `<div class="row"><span>${label} <span class="lbl">${unit}</span></span><span class="tctl" id="${id}" data-k="${k}" data-v="00:00"><input class="tseg" data-seg="h" value="00" maxlength="2" inputmode="numeric" pattern="[0-9]*" aria-label="小时"><span class="tcolon">:</span><input class="tseg" data-seg="m" value="00" maxlength="2" inputmode="numeric" pattern="[0-9]*" aria-label="分钟"></span></div>`;
+ if(type=='range')return `<div class="row"><span>${label}</span><span class="rangeWrap"><input id="${id}" data-k="${k}" type="range" min="${b}" max="${c}" step="${a}"><input id="${id}_n" type="number" min="${b}" max="${c}" step="${a}"></span></div>`;
+ return `<div class="row"><span>${label}${unit?' <span class="lbl">'+unit+'</span>':''}</span><input id="${id}" data-k="${k}" type="number" step="${a}" ${b!==undefined?'min="'+b+'"':''} ${c!==undefined?'max="'+c+'"':''} inputmode="decimal"></div>`}
+function build(el,def,prefix,dirtyId){el.innerHTML=def.map(d=>field(d,prefix)).join('');
+ el.querySelectorAll('input,select').forEach(e=>e.addEventListener('input',()=>{
+  if(e.type=='range'){const n=$(e.id+'_n');if(n)n.value=e.value}
+  if(e.id.endsWith('_n')){const r=$(e.id.slice(0,-2));if(r)r.value=e.value}
+  $(dirtyId).textContent='● 有未保存修改'}))}
+
+function tctlSet(el,v){const m=/^(\d{2}):(\d{2})$/.exec(v||'');const h=m?Math.min(23,+m[1]):0,mi=m?Math.min(59,+m[2]):0;
+ el.dataset.v=String(h).padStart(2,'0')+':'+String(mi).padStart(2,'0');
+ el.querySelector('[data-seg=h]').value=String(h).padStart(2,'0');
+ el.querySelector('[data-seg=m]').value=String(mi).padStart(2,'0')}
+function tctlSync(el){let h=parseInt(el.querySelector('[data-seg=h]').value)||0;
+ let m=parseInt(el.querySelector('[data-seg=m]').value)||0;
+ h=Math.min(23,Math.max(0,h));m=Math.min(59,Math.max(0,m));
+ el.dataset.v=String(h).padStart(2,'0')+':'+String(m).padStart(2,'0');return[h,m]}
+function tctlInit(el){const hs=el.querySelector('[data-seg=h]'),ms=el.querySelector('[data-seg=m]');
+ [hs,ms].forEach(inp=>{inp.addEventListener('focus',()=>inp.select());
+  inp.addEventListener('input',()=>{inp.value=inp.value.replace(/\D/g,'').slice(0,2);
+   tctlSync(el);if(el.closest('#paramsCard'))$('pDirty').textContent='● 有未保存修改';
+   if(inp===hs&&inp.value.length==2)ms.focus()});
+  inp.addEventListener('blur',()=>{const[h,m]=tctlSync(el);tctlSet(el,el.dataset.v)})})}
+build($('params'),PDEF,'p','pDirty');build($('eng'),EDEF,'e','eDirty');
+document.querySelectorAll('.tctl').forEach(tctlInit);
+function fill(def,prefix,obj){def.forEach(d=>{const e=$(prefix+'_'+d[0]);if(!e)return;
+ if(d[3]=='time'){tctlSet(e,obj.timer||'00:00');return}
+ if(obj[d[0]]===undefined)return;
+ if(e.type=='checkbox')e.checked=!!obj[d[0]];else e.value=obj[d[0]];
+ const n=$(prefix+'_'+d[0]+'_n');if(n)n.value=obj[d[0]]})}
+function collect(def,prefix){const o={};let bad='';
+ def.forEach(d=>{const e=$(prefix+'_'+d[0]);if(!e)return;
+  if(e.type=='checkbox'){o[d[0]]=e.checked?1:0;return}
+  if(d[3]=='time'){const v=e.dataset.v||'00:00';if(!/^\d{2}:\d{2}$/.test(v)){bad=d[1];return}o[d[0]]=v;return}
+  const v=parseFloat(e.value);if(isNaN(v)){bad=d[1];return}
+  if(e.min!==''&&v<parseFloat(e.min))bad=d[1];
+  if(e.max!==''&&v>parseFloat(e.max))bad=d[1];
+  o[d[0]]=v});
+ if(bad)throw new Error(bad+' 超出范围');return o}
+
+let progData=null,progLoaded=false;
+function progSegRow(i,seg){const h=String(Math.floor(seg.durMin/60)).padStart(2,'0'),m=String(seg.durMin%60).padStart(2,'0');
+ return `<div class="segRow"><span class="segNo">第${i+1}段</span><input data-seg="${i}" data-f="target" type="number" step="0.1" value="${seg.target}" aria-label="目标温度 ℃"><span class="tctl" data-seg="${i}"><input class="tseg" data-seg="h" value="${h}" maxlength="2" inputmode="numeric"><span class="tcolon">:</span><input class="tseg" data-seg="m" value="${m}" maxlength="2" inputmode="numeric"></span></div>`}
+function progRender(){if(!progData)return;const r=progData.recipes[+$('progRecipe').value];
+ const n=Math.min(16,Math.max(1,parseInt($('progSegCount').value)||r.segCount));
+ $('progSegs').innerHTML=r.segs.slice(0,n).map((s,i)=>progSegRow(i,s)).join('');
+ $('progSegs').querySelectorAll('.tctl').forEach(el=>{el.dataset.v='';tctlInit(el);
+  el.querySelectorAll('input').forEach(inp=>inp.addEventListener('input',()=>{progCollect();drawProgCurve()}))});
+ $('progSegs').querySelectorAll('input[data-f=target]').forEach(inp=>inp.addEventListener('input',()=>{progCollect();drawProgCurve()}));
+ progApplyEnabled();
+ drawProgCurve()}
+function progCollect(){if(!progData)return;const r=progData.recipes[+$('progRecipe').value];
+ r.segCount=Math.min(16,Math.max(1,parseInt($('progSegCount').value)||1));
+ document.querySelectorAll('#progSegs input[data-f=target]').forEach(inp=>{
+  const i=+inp.dataset.seg;if(r.segs[i])r.segs[i].target=parseFloat(inp.value)||0});
+ document.querySelectorAll('#progSegs .tctl').forEach(el=>{
+  const i=+el.dataset.seg;const[h,m]=tctlSync(el);if(r.segs[i])r.segs[i].durMin=h*60+m});
+ $('progDirty').textContent='● 有未保存修改'}
+function drawProgCurve(){if(!progData)return;const r=progData.recipes[+$('progRecipe').value];
+ const c=$('progCv'),dpr=devicePixelRatio||1,W=c.clientWidth,H=c.clientHeight;
+ if(!W)return;if(c.width!=W*dpr){c.width=W*dpr;c.height=H*dpr}
+ const x=c.getContext('2d');x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,H);
+ let t=0;const pts=[[0,lastStatus?lastStatus.sp:60]];
+ for(let i=0;i<r.segCount;i++){const s=r.segs[i];if(!s.durMin)continue;t+=s.durMin;pts.push([t,s.target])}
+ x.fillStyle='#7A8794';x.font='12px sans-serif';
+ if(pts.length<2){x.fillText('暂无有效段（时长为 00:00）',12,24);return}
+ let mn=Math.min(...pts.map(p=>p[1])),mx=Math.max(...pts.map(p=>p[1]));
+ const mg=Math.max(2,(mx-mn)*.12);mn-=mg;mx+=mg;
+ const L=42,R=8,T=12,B=24,Y=v=>T+(mx-v)/(mx-mn)*(H-T-B),X=v=>L+v/t*(W-L-R);
+ x.strokeStyle='#C9D2DD';x.lineWidth=1;
+ for(let i=0;i<=4;i++){const v=mn+(mx-mn)*i/4,y=Y(v);x.beginPath();x.moveTo(L,y);x.lineTo(W-R,y);x.stroke();x.fillText(v.toFixed(0),4,y+4)}
+ x.fillText('0',L,H-6);x.fillText(Math.floor(t/60)+':'+String(t%60).padStart(2,'0'),W-40,H-6);
+ x.strokeStyle='#3B82F6';x.lineWidth=2.5;x.lineJoin='round';x.beginPath();
+ pts.forEach((p,i)=>i?x.lineTo(X(p[0]),Y(p[1])):x.moveTo(X(p[0]),Y(p[1])));x.stroke();
+ x.fillStyle='#F97316';pts.forEach(p=>{x.beginPath();x.arc(X(p[0]),Y(p[1]),3.5,0,7);x.fill()})}
+async function loadProgram(force){if(progLoaded&&!force&&$('progDirty').textContent)return;
+ try{progData=await jget('/api/program');progLoaded=true;
+  $('progRecipe').value=progData.curRecipe;
+  $('progSegCount').value=progData.recipes[progData.curRecipe].segCount;
+  $('progEnabled').checked=!!progData.enabled;
+  $('progWait').checked=!!progData.waitEnable;$('progWaitBand').value=progData.waitBand;
+  $('progResume').checked=!!progData.resumeEnable;$('progDirty').textContent='';
+  progRender();setAuth(authed)}catch(e){}}
+function progRecipeChanged(){progCollect();const r=progData.recipes[+$('progRecipe').value];
+ $('progSegCount').value=r.segCount;progRender()}
+function progPayload(){progCollect();const ri=+$('progRecipe').value,r=progData.recipes[ri];
+ return{enabled:$('progEnabled').checked?1:0,recipe:ri,segCount:r.segCount,waitEnable:$('progWait').checked?1:0,
+  waitBand:parseFloat($('progWaitBand').value)||3,resumeEnable:$('progResume').checked?1:0,
+  segs:r.segs.slice(0,r.segCount)}}
+function progApplyEnabled(){const en=$('progEnabled')&&$('progEnabled').checked;
+ document.querySelectorAll('#progCard input,#progCard select,#progCard button').forEach(e=>{e.disabled=!authed||(!en&&e.id!='progEnabled')});
+ if($('progEnabled'))$('progEnabled').disabled=!authed}
+async function progEnabledChanged(){if(!authed)return msg('请先登录');
+ try{progData=await jpost('/api/program',{enabled:$('progEnabled').checked?1:0});
+  msg($('progEnabled').checked?'程序段已打开，主页出现程序入口':'程序段已关闭');progApplyEnabled();status()}catch(e){}}
+async function progSave(){if(!authed)return msg('请先登录');
+ try{progData=await jpost('/api/program',progPayload());$('progDirty').textContent='';
+  msg('配方已保存');progRender()}catch(e){}}
+async function progCmd(cmd){if(!authed)return msg('请先登录');
+ if(cmd=='stop'&&!confirm('停止程序？回到手动设定温度。'))return;
+ try{const o=progPayload();o.cmd=cmd;progData=await jpost('/api/program',o);
+  $('progDirty').textContent='';msg('程序指令已发送');status()}catch(e){}}
+async function loadParams(force){if(pLoaded&&!force&&$('pDirty').textContent)return;
+ try{const o=await jget('/api/params');fill(PDEF,'p',o);loadedTimer=o.timer||'00:00';pLoaded=true;$('pDirty').textContent='';setAuth(authed)}catch(e){}}
+async function saveParams(){if(!authed)return msg('请先登录');let o;try{o=collect(PDEF,'p')}catch(e){return msg(e.message)}
+ if(o.alarmLo>=o.alarmHi)return msg('报警下限必须小于上限');
+ if(loadedTimer&&o.timer===loadedTimer){delete o.timer}
+ $('saveP').disabled=true;try{await jpost('/api/params',o);$('pDirty').textContent='';msg('参数已保存');status();loadParams(true)}catch(e){}finally{$('saveP').disabled=false}}
+async function toggleRun(){if(!authed)return msg('请先登录');
+ if(run&&!confirm('确定停止运行？加热输出将关闭。'))return;
+ try{await jpost('/api/params',{run:run?0:1});msg(run?'已停止':'已启动');status()}catch(e){}}
+async function loadEng(force){if(!authed)return;if(eLoaded&&!force&&$('eDirty').textContent)return;
+ try{fill(EDEF,'e',await jget('/api/eng'));eLoaded=true;$('eDirty').textContent='';setAuth(true)}catch(e){}}
+async function saveEng(){if(!authed)return msg('请先登录');let o;try{o=collect(EDEF,'e')}catch(e){return msg(e.message)}
+ if(o.spMin>=o.spMax)return msg('设定下限必须小于上限');
+ if(!confirm('保存工程参数？采集/IO 配置错误可能导致采不到温度或加热失控。'))return;
+ try{await jpost('/api/eng',o);$('eDirty').textContent='';msg('工程参数已保存');loadEng(true)}catch(e){}}
+async function autoTune(){if(!authed)return msg('请先登录');
+ if(!confirm('启动 PID 自整定？设备会主动升降温一段时间。'))return;
+ try{await jpost('/api/eng',{autoTune:1});msg('自整定已启动')}catch(e){}}
+async function login(){const b=$('loginBtn');b.disabled=true;
+ try{await jpost('/api/login',{password:$('pw').value});$('pw').value='';setAuth(true);msg('登录成功');loadParams(true)}
+ catch(e){msg('密码错误')}finally{b.disabled=false}}
+$('pw').addEventListener('keydown',e=>{if(e.key=='Enter')login()});
+async function logout(){try{await jpost('/api/logout',{})}catch(e){}setAuth(false);msg('已退出登录')}
+async function chpw(){if($('pw2').value.length<4)return msg('新密码至少 4 位');
+ try{await jpost('/api/password',{password:$('pw2').value});$('pw2').value='';msg('密码已修改')}catch(e){}}
+async function scan(){const b=$('scanBtn');b.disabled=true;b.textContent='扫描中…';
+ try{const r=await jget('/api/wifi/scan');
+  $('ssidSel').innerHTML=r.nets.length?r.nets.map(n=>`<option value="${n.ssid.replace(/"/g,'&quot;')}">${n.ssid} · ${n.rssi}dBm${n.open?' · 开放':''}</option>`).join(''):'<option value="">未扫到网络</option>';
+  if(r.nets.length)$('ssid').value=r.nets[0].ssid;msg('扫描完成，共 '+r.nets.length+' 个网络')}
+ catch(e){msg('扫描失败')}finally{b.disabled=false;b.textContent='扫描'}}
+$('ssidSel').onchange=e=>$('ssid').value=e.target.value;
+async function saveWifi(){if(!authed)return msg('请先登录');if(!$('ssid').value.trim())return msg('请输入 SSID');
+ try{await jpost('/api/wifi',{ssid:$('ssid').value.trim(),password:$('wpass').value});
+ msg('已保存，设备连接中；请在设备设置页查看新 IP',5000)}catch(e){}}
+function ota(){if(!authed)return msg('请先登录');const f=$('fw').files[0];if(!f)return msg('先选固件文件');
+ if(!confirm('上传并升级固件 '+f.name+'？升级后设备自动重启。'))return;
+ const fd=new FormData();fd.append('fw',f);const xhr=new XMLHttpRequest();
+ $('otaProg').hidden=false;$('otaBtn').disabled=true;
+ xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);
+  $('otaProg').value=p;$('otaText').textContent='上传中 '+p+'%'}};
+ xhr.onload=()=>{$('otaBtn').disabled=false;
+  $('otaText').textContent=xhr.status==200?'升级完成，设备重启中，请稍后刷新页面':'升级失败（'+xhr.status+'）';
+  msg($('otaText').textContent,5000)};
+ xhr.onerror=()=>{$('otaBtn').disabled=false;$('otaText').textContent='上传中断，请检查连接后重试'};
+ xhr.open('POST','/api/ota');xhr.send(fd)}
+(async()=>{await status();curve();loadParams(true);loadProgram(true);
+ try{setAuth((await jget('/api/session')).authed)}catch(e){}
+ setInterval(status,1000);setInterval(curve,5000)})();
+</script></body></html>

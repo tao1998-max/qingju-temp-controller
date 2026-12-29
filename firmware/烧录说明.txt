@@ -1,11 +1,13 @@
-青桔温控固件 v1.33.0 烧录说明
+青桔温控固件 v1.37.0 r19 烧录说明
 ================================
-文件: temp-controller-firmware-v33.factory.bin (整包: bootloader+分区表+应用)
+整包烧录文件: temp-controller-firmware-v37r19.factory.bin (bootloader+分区表+应用)
 地址: 0x0
-芯片: ESP32-S3 (ES3C35P, 16MB Flash)
+芯片: ESP32-S3 (ES3C35P, 16MB Flash, 8MB PSRAM)
+OTA 升级文件: temp-controller-app-v1.37.0r19.bin (Web 后台 OTA 上传用，不要烧 0x0)
 
 方法一 esptool:
-  esptool.py --chip esp32s3 write_flash 0x0 temp-controller-firmware-v33.factory.bin
+  esptool.py --chip esp32s3 write_flash 0x0 temp-controller-firmware-v37r19.factory.bin
 方法二 Flash Download Tool: 选 ESP32-S3, 文件地址填 0x0, 开始。
 进下载模式: 按住 BOOT 上电/复位。
 串口日志: Type-C USB CDC, 115200。
+WiFi 配网: 热点 QingJu-Temp-XXXX 密码 12345678, 浏览器开 192.168.4.1; 后台管理员密码 admin123。
