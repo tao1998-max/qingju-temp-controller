@@ -14,3 +14,9 @@ bool netApActive();
 String netStatusText();      // short status for the settings page
 String netIpText();          // STA IP, or AP IP while provisioning
 String netApName();
+// OTA progress for the device UI (net task writes, uiTick reads)
+extern volatile uint8_t gOtaState;  // 0 idle, 1 uploading, 2 done (rebooting), 3 failed
+extern volatile uint8_t gOtaPct;    // 0..100
+extern volatile uint32_t gOtaBytes, gOtaTotal;
+extern char gOtaName[48];
+extern char gOtaErr[40];

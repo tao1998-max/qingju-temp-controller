@@ -508,6 +508,7 @@ void modbusTick(){
   if(pendAlarm){ if(sendOneOutput(false)) pendAlarm=false; return; }
   if(now - lastOutWrite > 1000){ // heartbeat refresh, alternate channels (each ~2 s, inside a 5 s module watchdog)
     static bool hbHeater=true; hbHeater=!hbHeater;
+    if(!hbHeater && !P.alarmCoil) hbHeater=true; // alarm coil disabled: never touch the alarm channel
     sendOneOutput(hbHeater); return;
   }
   if(now < nextPoll) return;

@@ -73,10 +73,23 @@ static lv_obj_t *lblHomeTimer=nullptr; // v34 stop-timer remaining on the home h
 static lv_obj_t *lblHomeProg=nullptr; // r4 program entry on the home header (switch on only)
 static lv_obj_t *chart; static lv_chart_series_t *serPv,*serSp;
 static lv_obj_t *lblYAxis[5]={nullptr};
+static lv_obj_t *lblChartTitle=nullptr,*lblXAxis[5]={nullptr};
+static lv_obj_t *legSwSp=nullptr,*legLblSp=nullptr; static bool legSwSpDash=false;
+// program-profile overlay on the curve page: while 程序段开关 is on and the
+// running/selected recipe has timed segments the curve page becomes a
+// program-timeline view - dashed orange = programmed SP profile, solid blue
+// = PV history mapped onto that timeline (program.cpp engine).
+static bool chartProgOverlay=false;
+static float chartProfT[PROG_SEGS+2],chartProfV[PROG_SEGS+2];
+static int chartProfN=0;
+static float chartProfTotal=0;
+static float chartSampT[240]; static int32_t chartSampV[240]; // scratch: valid run samples oldest->newest
+static int32_t gChartMn=0,gChartMx=120;
 static lv_obj_t *paramSc=nullptr,*commSc=nullptr;
 static lv_obj_t *lblAlarmDetail;
 static lv_obj_t *alarmModal=nullptr,*lblAlarmModalTitle=nullptr,*lblAlarmModalBody=nullptr;
 static lv_obj_t* alarmBox=nullptr; // v34: dialog box for in/out animation
+static lv_obj_t *otaModal=nullptr,*otaBox=nullptr,*lblOtaTitle=nullptr,*lblOtaPct=nullptr,*lblOtaInfo=nullptr,*lblOtaHint=nullptr,*barOta=nullptr; // OTA progress dialog
 static char curFaultMsg[96]="", ackedFaultMsg[96]="";
 // r13: ack suppression by fault SET, not by title string. The modal
 // title shows only the highest-priority fault, so keying the ack on
@@ -97,7 +110,7 @@ static int32_t listVisibleContentH(lv_obj_t*sc);
 static int curPage=0; static bool chartForce=false;
 static float pvShown=NAN;
 int32_t* g_scaleTmp=nullptr;
-uint8_t g_autoTuneTmp=0,g_overCutTmp=1,g_formatTmp=0,g_coolingTmp=0;
+uint8_t g_autoTuneTmp=0,g_overCutTmp=1,g_alarmCoilTmp=0,g_formatTmp=0,g_coolingTmp=0;
 uint8_t g_timerEnTmp=0; // v34 timer mode switch tmp (关/开)
 uint8_t* g_ioFuncTmpPtr=nullptr; // r5 ioFunc choice tmp (0=FC5 1=FC6 2=FC15)
 uint8_t g_progEnTmp=0; // r4 program master switch tmp (关/开)
@@ -1182,12 +1195,148 @@ static void buildHome(lv_obj_t*pg){
   },LV_EVENT_CLICKED,nullptr);
 }
 static lv_obj_t *lblChartNow=nullptr;
-static lv_obj_t* legendItem(lv_obj_t*row,lv_color_t col,const char*txt){
+// dashed swatch for the program-profile legend item (drawn over the
+// transparent swatch box; the solid bg is used in normal chart mode)
+static void legendSwDraw(lv_event_t*e){
+  if(!legSwSpDash) return;
+  lv_obj_t*sw=lv_event_get_target_obj(e);
+  if(sw!=legSwSp) return;
+  lv_layer_t*layer=lv_event_get_layer(e);
+  if(!layer) return;
+  lv_area_t c; lv_obj_get_coords(sw,&c);
+  lv_draw_rect_dsc_t d; lv_draw_rect_dsc_init(&d);
+  d.base.layer=layer; d.bg_color=ORANGE; d.bg_opa=LV_OPA_COVER; d.radius=2;
+  for(int i=0;i<3;i++){
+    lv_area_t a={c.x1+i*7,c.y1+1,c.x1+i*7+3,c.y2-1};
+    lv_draw_rect(layer,&d,&a);
+  }
+}
+static lv_obj_t* legendItem(lv_obj_t*row,lv_color_t col,const char*txt,lv_obj_t**swOut,lv_obj_t**lblOut){
   lv_obj_t*sw=lv_obj_create(row);
   lv_obj_set_size(sw,18,4); lv_obj_set_style_radius(sw,2,0);
   lv_obj_set_style_bg_color(sw,col,0); lv_obj_set_style_border_width(sw,0,0);
   lv_obj_set_style_pad_all(sw,0,0); lv_obj_clear_flag(sw,LV_OBJ_FLAG_SCROLLABLE);
-  return label(row,txt,&font_cn_14,DIM);
+  lv_obj_add_event_cb(sw,legendSwDraw,LV_EVENT_DRAW_MAIN_END,nullptr);
+  if(swOut) *swOut=sw;
+  lv_obj_t*l=label(row,txt,&font_cn_14,DIM);
+  if(lblOut) *lblOut=l;
+  return l;
+}
+// ---- program-profile overlay helpers (curve page) ----
+static float progClampSp(float v){ return constrain(v,P.spMin,P.spMax); }
+static int progChartRecipe(){
+  return (programActive()||S.progState==PROG_DONE)?(int)S.progRecipe:(int)PG.curRecipe;
+}
+// Build the programmed SP polyline (program seconds, degC). Start temp is
+// the recorded program start while running/done (matches the controller
+// ramp origin); in the idle preview it is the current PV (what a start
+// would use). Returns false when the recipe has no timed segment.
+static bool buildProgProfile(float*T,float*V,int&n,float&total,int&recipe){
+  int ri=progChartRecipe();
+  if(ri<0||ri>=PROG_RECIPES) return false;
+  recipe=ri;
+  const ProgRecipe&r=PG.recipes[ri];
+  float t0;
+  if(programActive()||S.progState==PROG_DONE){
+    t0=programStartTemp();
+    if(isnan(t0)||isinf(t0)) t0=(S.sensorOk&&!isnan(S.pv))?S.pv:P.setpoint;
+  } else {
+    t0=(S.sensorOk&&!isnan(S.pv))?S.pv:P.setpoint;
+  }
+  t0=progClampSp(t0);
+  n=0; float t=0,cur=t0;
+  T[n]=0; V[n]=cur; n++;
+  for(int i=0;i<r.segCount&&i<PROG_SEGS;i++){
+    uint16_t dm=r.segs[i].durMin;
+    if(!dm) continue;
+    t+=(float)dm*60.0f;
+    cur=progClampSp(r.segs[i].target);
+    if(n<PROG_SEGS+2){ T[n]=t; V[n]=cur; n++; }
+  }
+  total=t;
+  return n>=2&&total>0;
+}
+// cheap change signature over everything the program view depends on
+static uint32_t progChartSig(){
+  uint32_t h=PG.enabled?1u:0u;
+  int ri=progChartRecipe();
+  h=h*31u+(uint32_t)S.progState;
+  h=h*31u+(uint32_t)PG.curRecipe;
+  h=h*31u+(uint32_t)ri;
+  if(ri>=0&&ri<PROG_RECIPES){
+    const ProgRecipe&r=PG.recipes[ri];
+    h=h*31u+r.segCount;
+    for(int i=0;i<r.segCount&&i<PROG_SEGS;i++){
+      uint32_t tb; memcpy(&tb,&r.segs[i].target,4);
+      h=h*31u+tb; h=h*31u+r.segs[i].durMin;
+    }
+  }
+  return h;
+}
+// dashed programmed profile drawn over the chart (after its series lines):
+// dashes are generated in pixel space along the polyline (LVGL's SW line
+// renderer only dashes axis-aligned lines, ramps would come out solid)
+static void chartProgOverlayDraw(lv_event_t*e){
+  if(!chartProgOverlay||chartProfN<2||chartProfTotal<=0) return;
+  lv_obj_t*o=lv_event_get_target_obj(e);
+  lv_layer_t*layer=lv_event_get_layer(e);
+  if(!o||!layer||gChartMx<=gChartMn) return;
+  lv_area_t c; lv_obj_get_coords(o,&c);
+  int32_t bw=lv_obj_get_style_border_width(o,LV_PART_MAIN);
+  int32_t padL=lv_obj_get_style_pad_left(o,LV_PART_MAIN)+bw;
+  int32_t padT=lv_obj_get_style_pad_top(o,LV_PART_MAIN)+bw;
+  int32_t w=lv_obj_get_content_width(o),h=lv_obj_get_content_height(o);
+  if(w<4||h<4) return;
+  int32_t x_ofs=c.x1+padL-lv_obj_get_scroll_left(o);
+  int32_t y_ofs=c.y1+padT-lv_obj_get_scroll_top(o);
+  lv_point_precise_t px[PROG_SEGS+2];
+  int32_t pn=chartProfN; if(pn>PROG_SEGS+2) pn=PROG_SEGS+2;
+  for(int i=0;i<pn;i++){
+    float fx=chartProfT[i]/chartProfTotal;
+    if(fx<0) fx=0; if(fx>1) fx=1;
+    px[i].x=(lv_value_precise_t)(int32_t)lroundf((float)x_ofs+(float)w*fx);
+    int32_t vy=(int32_t)lroundf(chartProfV[i]);
+    px[i].y=(lv_value_precise_t)lv_map(vy,gChartMn,gChartMx,y_ofs+h,y_ofs);
+  }
+  // clip to the plot content area like the chart's own series
+  lv_area_t clip_ori=layer->_clip_area;
+  lv_area_t plot={x_ofs-2,y_ofs-2,x_ofs+w+2,y_ofs+h+2};
+  lv_area_t clip={clip_ori.x1>plot.x1?clip_ori.x1:plot.x1, clip_ori.y1>plot.y1?clip_ori.y1:plot.y1,
+                  clip_ori.x2<plot.x2?clip_ori.x2:plot.x2, clip_ori.y2<plot.y2?clip_ori.y2:plot.y2};
+  if(clip.x1>clip.x2||clip.y1>clip.y2) return;
+  layer->_clip_area=clip;
+  const float ON=7.0f,OFF=5.0f;
+  static lv_point_precise_t buf[3*120];
+  int32_t np=0;
+  lv_draw_line_dsc_t d; lv_draw_line_dsc_init(&d);
+  d.base.layer=layer; d.color=ORANGE; d.width=3; d.round_start=1; d.round_end=1; d.opa=LV_OPA_COVER;
+  bool inDash=true; float rem=ON;
+  for(int i=0;i<pn-1;i++){
+    float x0=(float)px[i].x,y0=(float)px[i].y,x1=(float)px[i+1].x,y1=(float)px[i+1].y;
+    float dx=x1-x0,dy=y1-y0,len=sqrtf(dx*dx+dy*dy);
+    if(len<0.05f) continue;
+    float ux=dx/len,uy=dy/len,t=0;
+    while(t<len-0.02f){
+      if(rem<0.05f){ inDash=!inDash; rem=inDash?ON:OFF; continue; }
+      float step=len-t<rem?len-t:rem;
+      if(inDash){
+        if(np+3>(int32_t)(sizeof(buf)/sizeof(buf[0]))){
+          d.points=buf; d.point_cnt=np; lv_draw_line(layer,&d); np=0;
+        }
+        buf[np].x=(lv_value_precise_t)(int32_t)lroundf(x0+ux*t);
+        buf[np].y=(lv_value_precise_t)(int32_t)lroundf(y0+uy*t);
+        np++;
+        buf[np].x=(lv_value_precise_t)(int32_t)lroundf(x0+ux*(t+step));
+        buf[np].y=(lv_value_precise_t)(int32_t)lroundf(y0+uy*(t+step));
+        np++;
+        buf[np].x=LV_DRAW_LINE_POINT_NONE; buf[np].y=LV_DRAW_LINE_POINT_NONE;
+        np++;
+      }
+      t+=step; rem-=step;
+    }
+  }
+  if(np>0){ d.points=buf; d.point_cnt=np; lv_draw_line(layer,&d); }
+  layer->_clip_area=clip_ori;
 }
 static void buildChart(lv_obj_t*pg){
   // v17: axes with tick labels + units. LVGL 9 chart has no axis-tick
@@ -1203,7 +1352,7 @@ static void buildChart(lv_obj_t*pg){
   lv_obj_set_flex_align(chdr,LV_FLEX_ALIGN_SPACE_BETWEEN,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
   lv_obj_set_style_bg_opa(chdr,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(chdr,0,0);
   lv_obj_set_style_pad_all(chdr,0,0); lv_obj_clear_flag(chdr,LV_OBJ_FLAG_SCROLLABLE);
-  label(chdr,"温度曲线（20分钟）",&font_cn_20,TXT);
+  lblChartTitle=label(chdr,"温度曲线（20分钟）",&font_cn_20,TXT);
   makeWarnPill(chdr,1);
   lblChartNow=label(chdr,"",&font_cn_14,DIM);
   // legend row: Y unit at axis column, colour swatches + series names
@@ -1216,8 +1365,8 @@ static void buildChart(lv_obj_t*pg){
   lv_obj_set_style_pad_all(leg,0,0); lv_obj_clear_flag(leg,LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_t*unit=label(leg,"℃",&font_cn_14,DIM);
   lv_obj_set_width(unit,46); lv_obj_set_style_text_align(unit,LV_TEXT_ALIGN_RIGHT,0);
-  legendItem(leg,PRIMARY,"当前温度");
-  legendItem(leg,ORANGE,"设定温度");
+  legendItem(leg,PRIMARY,"当前温度",nullptr,nullptr);
+  legendItem(leg,ORANGE,"设定温度",&legSwSp,&legLblSp);
   // plot row: Y tick labels + chart
   lv_obj_t*plot=lv_obj_create(pg);
   lv_obj_set_width(plot,lv_pct(100)); lv_obj_set_flex_grow(plot,1);
@@ -1256,6 +1405,7 @@ static void buildChart(lv_obj_t*pg){
   lv_obj_set_style_line_width(chart,1,LV_PART_MAIN);
   serPv=lv_chart_add_series(chart,PRIMARY,LV_CHART_AXIS_PRIMARY_Y);
   serSp=lv_chart_add_series(chart,ORANGE,LV_CHART_AXIS_PRIMARY_Y);
+  lv_obj_add_event_cb(chart,chartProgOverlayDraw,LV_EVENT_DRAW_MAIN_END,nullptr); // dashed program profile on top
   // X tick labels under the plot (spacer = Y column + gap)
   lv_obj_t*xrow=lv_obj_create(pg);
   lv_obj_set_width(xrow,lv_pct(100)); lv_obj_set_height(xrow,20);
@@ -1275,7 +1425,7 @@ static void buildChart(lv_obj_t*pg){
   lv_obj_set_style_pad_left(xticks,10,0); lv_obj_set_style_pad_right(xticks,10,0);
   lv_obj_clear_flag(xticks,LV_OBJ_FLAG_SCROLLABLE);
   const char*xLbl[5]={"-20分","-15分","-10分","-5分","0分"};
-  for(int i=0;i<5;i++) label(xticks,xLbl[i],&font_cn_14,DIM);
+  for(int i=0;i<5;i++) lblXAxis[i]=label(xticks,xLbl[i],&font_cn_14,DIM);
 }
 // v26: engineering rows are FLAT children of the list (registered
 // here, hidden by default) instead of one nested container, so each
@@ -1736,6 +1886,10 @@ static void buildParams(lv_obj_t*pg){
   { Stepper st{nullptr,nullptr,nullptr,&g_overCutTmp,1,0,1,nullptr,"%.0f"};
     static const char* const onOff2[]={"关","开"}; st.map=onOff2;
     addStepper(es,"超温断电",st); }
+  g_alarmCoilTmp=P.alarmCoil?1:0;
+  { Stepper st{nullptr,nullptr,nullptr,&g_alarmCoilTmp,1,0,1,nullptr,"%.0f"};
+    static const char* const onOff3[]={"关","开"}; st.map=onOff3;
+    addStepper(es,"报警线圈",st); } // optional IO alarm output, default off
   addStepper(es,"温度修正 ℃",{&P.sensorOffset,nullptr,nullptr,nullptr,0.1f,-10,10,nullptr,"%.1f"});
   addStepper(es,"滤波系数",{&P.filterK,nullptr,nullptr,nullptr,0.05f,0.05f,1,nullptr,"%.2f"});
   addActionRow(es,"退出工程模式",[](lv_event_t*){ setEngMode(false); });
@@ -2108,12 +2262,90 @@ void uiInit(){
     // title-bar warning pill stays until the fault clears
   },LV_EVENT_CLICKED,nullptr);
   lv_obj_add_flag(alarmModal,LV_OBJ_FLAG_HIDDEN);
+  // ---- OTA update dialog (firmware upload progress / result) ----
+  otaModal=lv_obj_create(lv_layer_top());
+  lv_obj_set_size(otaModal,lv_pct(100),lv_pct(100));
+  lv_obj_set_style_bg_color(otaModal,SCRIM,0);
+  lv_obj_set_style_bg_opa(otaModal,LV_OPA_50,0);
+  lv_obj_set_style_border_width(otaModal,0,0);
+  lv_obj_set_style_pad_all(otaModal,0,0);
+  lv_obj_clear_flag(otaModal,LV_OBJ_FLAG_SCROLLABLE);
+  otaBox=card(otaModal);
+  lv_obj_set_size(otaBox,340,196); lv_obj_center(otaBox); colFlex(otaBox,DIALOG_PAD,8);
+  lv_obj_set_flex_align(otaBox,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_radius(otaBox,R_CARD,0);
+  lv_obj_add_flag(otaBox,LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+  lblOtaTitle=label(otaBox,"固件传输中",&font_cn_20,PRIMARY);
+  lv_obj_t*prow=lv_obj_create(otaBox);
+  lv_obj_set_size(prow,LV_SIZE_CONTENT,52);
+  lv_obj_set_flex_flow(prow,LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(prow,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_END,LV_FLEX_ALIGN_END);
+  lv_obj_set_style_pad_all(prow,0,0); lv_obj_set_style_pad_column(prow,4,0);
+  lv_obj_set_style_bg_opa(prow,LV_OPA_TRANSP,0); lv_obj_set_style_border_width(prow,0,0);
+  lv_obj_clear_flag(prow,LV_OBJ_FLAG_SCROLLABLE);
+  lblOtaPct=label(prow,"0",&font_num_48,PRIMARY);
+  label(prow,"%",&font_cn_20,PRIMARY);
+  barOta=lv_bar_create(otaBox);
+  lv_obj_set_width(barOta,lv_pct(100)); lv_obj_set_height(barOta,10);
+  lv_obj_set_style_radius(barOta,5,LV_PART_MAIN); lv_obj_set_style_radius(barOta,5,LV_PART_INDICATOR);
+  lv_bar_set_range(barOta,0,100); lv_bar_set_value(barOta,0,LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(barOta,LINE,LV_PART_MAIN);
+  lv_obj_set_style_bg_color(barOta,PRIMARY,LV_PART_INDICATOR);
+  lblOtaInfo=label(otaBox,"",&font_cn_14,DIM);
+  lv_obj_set_width(lblOtaInfo,lv_pct(100));
+  lv_obj_set_style_text_align(lblOtaInfo,LV_TEXT_ALIGN_CENTER,0);
+  lblOtaHint=label(otaBox,"请不要断电，完成后自动重启",&font_cn_14,DIM);
+  lv_obj_set_width(lblOtaHint,lv_pct(100));
+  lv_obj_set_style_text_align(lblOtaHint,LV_TEXT_ALIGN_CENTER,0);
+  lv_obj_add_flag(otaModal,LV_OBJ_FLAG_HIDDEN);
   showPage(0);
   // r16: pre-build every popup once at boot (hidden) so first open
   // never pays object/style creation in the PSRAM pool
   buildEditorOnce(); buildChoiceOnce(); buildEngConfirm();
   openTimerScreen(); lv_obj_add_flag(timerOv,LV_OBJ_FLAG_HIDDEN);
   openProgSegEditor(0); lv_obj_add_flag(progEditOv,LV_OBJ_FLAG_HIDDEN);
+}
+// OTA progress dialog: mirrors gOtaState from the net task (1 uploading,
+// 2 done -> rebooting, 3 failed shown 8 s). Runs on top of every page and
+// swallows touches while visible.
+static void otaUiTick(){
+  if(!otaModal) return;
+  static uint8_t stShown=0, pctShown=255; static uint32_t bytesShown=0xFFFFFFFFu,totalShown=0xFFFFFFFFu;
+  static uint32_t failAt=0;
+  uint8_t st=gOtaState;
+  if(st==0){
+    if(stShown!=0){ stShown=0; lv_obj_add_flag(otaModal,LV_OBJ_FLAG_HIDDEN); }
+    return;
+  }
+  if(st==3 && stShown==3 && lv_tick_elaps(failAt)>8000){ // failure dialog auto-dismiss
+    gOtaState=0; stShown=0; lv_obj_add_flag(otaModal,LV_OBJ_FLAG_HIDDEN); return;
+  }
+  if(st!=stShown){
+    stShown=st;
+    if(st==3) failAt=lv_tick_get();
+    lv_obj_clear_flag(otaModal,LV_OBJ_FLAG_HIDDEN);
+    animIn(otaBox);
+    pctShown=255; bytesShown=0xFFFFFFFFu; totalShown=0xFFFFFFFFu;
+    lv_color_t col=st==3?RED:(st==2?GREEN:PRIMARY);
+    lv_obj_set_style_bg_color(barOta,col,LV_PART_INDICATOR);
+    setTextColorIfChanged(lblOtaPct,col);
+    setTextColorIfChanged(lblOtaTitle,col);
+    setTextIfChanged(lblOtaTitle, st==1?"固件传输中":(st==2?"传输完成，正在重启…":"固件传输错误"));
+    setTextIfChanged(lblOtaHint, st==1?"请不要断电，完成后自动重启":(st==2?"校验通过，设备正在重启":"请检查固件文件后重新上传"));
+  }
+  lv_obj_move_foreground(otaModal);
+  if(st==1||st==2){
+    uint8_t pct=gOtaPct; if(pct>100) pct=100;
+    if(pct!=pctShown){ pctShown=pct; char b[8]; snprintf(b,sizeof b,"%u",(unsigned)pct);
+      setTextIfChanged(lblOtaPct,b); lv_bar_set_value(barOta,(int32_t)pct,LV_ANIM_OFF); }
+    uint32_t by=gOtaBytes, tot=gOtaTotal;
+    if(by!=bytesShown||tot!=totalShown){ bytesShown=by; totalShown=tot; char b[96];
+      if(tot>0) snprintf(b,sizeof b,"%s  %.2f / %.2f MB",gOtaName[0]?gOtaName:"firmware",(double)by/1048576.0,(double)tot/1048576.0);
+      else snprintf(b,sizeof b,"%s  %.2f MB",gOtaName[0]?gOtaName:"firmware",(double)by/1048576.0);
+      setTextIfChanged(lblOtaInfo,b); }
+  } else {
+    if(pctShown!=254){ pctShown=254; setTextIfChanged(lblOtaInfo,gOtaErr[0]?gOtaErr:"系统错误"); }
+  }
 }
 void uiTick(){
   // v31: scroll watchdog REMOVED. Official LVGL scroll/snap examples
@@ -2125,12 +2357,12 @@ void uiTick(){
   // Previously every tick forced tmp into P, silently reverting any
   // Modbus write to brightness/baud/format/sound/etc within 250 ms.
   static int32_t pBright,pScale,pSlaveBaud,pAcqBaud;
-  static int pOver,pSound,pBeep,pFmt,pCool;
+  static int pOver,pAlarmCoil,pSound,pBeep,pFmt,pCool;
   static bool tmpInit=false;
   if(!tmpInit){ tmpInit=true; // seed from current tmp: no boot-time rewrite
     pBright=g_brightTmp; pScale=g_scaleTmp?*g_scaleTmp:0;
     pSlaveBaud=g_slaveBaudTmp; pAcqBaud=g_acqBaudTmp;
-    pOver=g_overCutTmp; pSound=g_soundTmp; pBeep=g_alarmBeepTmp; pFmt=g_formatTmp; pCool=g_coolingTmp; }
+    pOver=g_overCutTmp; pAlarmCoil=g_alarmCoilTmp; pSound=g_soundTmp; pBeep=g_alarmBeepTmp; pFmt=g_formatTmp; pCool=g_coolingTmp; }
   if(g_brightTmp!=pBright){ pBright=g_brightTmp;
     P.brightness=(uint8_t)constrain((int32_t)lroundf(g_brightTmp*255.0f/100.0f),16,255); paramsSave(); }
   else g_brightTmp=constrain((int32_t)lroundf(P.brightness*100.0f/255.0f),10,100), pBright=g_brightTmp;
@@ -2140,6 +2372,8 @@ void uiTick(){
   if(g_autoTuneTmp){ P.autoTuneReq=true; g_autoTuneTmp=0; }
   if(g_overCutTmp!=pOver){ pOver=g_overCutTmp; P.overTempCut=g_overCutTmp!=0; paramsSave(); }
   else { g_overCutTmp=P.overTempCut?1:0; pOver=g_overCutTmp; }
+  if(g_alarmCoilTmp!=pAlarmCoil){ pAlarmCoil=g_alarmCoilTmp; P.alarmCoil=g_alarmCoilTmp!=0; paramsSave(); }
+  else { g_alarmCoilTmp=P.alarmCoil?1:0; pAlarmCoil=g_alarmCoilTmp; }
   if(g_coolingTmp!=pCool){ pCool=g_coolingTmp; P.coolingMode=g_coolingTmp!=0; paramsSave(); }
   else { g_coolingTmp=P.coolingMode?1:0; pCool=g_coolingTmp; }
   if(g_soundTmp!=pSound){ pSound=g_soundTmp; P.soundOn=g_soundTmp!=0; paramsSave(); }
@@ -2348,21 +2582,89 @@ void uiTick(){
     setTextIfChanged(lblChartNow,cb); }
   // chart data only changes when a new history sample is pushed (1/5 s)
   // or the setpoint moves -- refreshing at 1 Hz redrew the full chart 4 of
-  // 5 times for nothing (14-27 ms each).
+  // 5 times for nothing (14-27 ms each). Program config/state changes also
+  // force a refresh (program-curve view switch, edits, start/stop/skip).
+  { static uint32_t lastSigP=0xFFFFFFFFu; uint32_t sigP=progChartSig();
+    if(sigP!=lastSigP){ lastSigP=sigP; if(curPage==1) chartForce=true; } }
   static uint16_t lastHistShown=0xFFFF; static float lastChartSp=1e30f;
   if(curPage==1 && (chartForce || S.histHead!=lastHistShown || fabsf(programEffectiveSp()-lastChartSp)>0.5f)){
     chartForce=false; lastHistShown=S.histHead; lastChartSp=programEffectiveSp();
+    // Program-curve view: 程序段开关 on + recipe has timed segments ->
+    // X axis = program time 0..total, dashed orange = programmed SP
+    // profile, blue = PV history mapped onto the program timeline. When
+    // idle it is a preview (start temp = current PV, what a start uses).
+    bool pm=false; int pRi=-1;
+    { float pT[PROG_SEGS+2],pV[PROG_SEGS+2]; int pn=0; float pTot=0;
+      if(PG.enabled) pm=buildProgProfile(pT,pV,pn,pTot,pRi);
+      if(pm){ chartProfN=pn; chartProfTotal=pTot;
+        for(int i=0;i<pn;i++){ chartProfT[i]=pT[i]; chartProfV[i]=pV[i]; } } }
+    chartProgOverlay=pm;
+    bool pvLive=pm&&(programActive()||S.progState==PROG_DONE);
+    if(pm){
+      char tb[32]; snprintf(tb,sizeof tb,"程序曲线 · 配方%d",pRi+1);
+      setTextIfChanged(lblChartTitle,tb);
+      for(int i=0;i<5;i++){ char xb[16]; int sec=(int)(chartProfTotal*(float)i/4.0f+0.5f);
+        if(sec>=3600) snprintf(xb,sizeof xb,"%d:%02d:%02d",sec/3600,(sec/60)%60,sec%60);
+        else snprintf(xb,sizeof xb,"%d:%02d",sec/60,sec%60);
+        setTextIfChanged(lblXAxis[i],xb); }
+      setTextIfChanged(legLblSp,"程序设定");
+      if(!legSwSpDash&&legSwSp){ legSwSpDash=true;
+        lv_obj_set_style_bg_opa(legSwSp,LV_OPA_TRANSP,0); lv_obj_invalidate(legSwSp); }
+    } else {
+      setTextIfChanged(lblChartTitle,"温度曲线（20分钟）");
+      static const char* const xLbl[5]={"-20分","-15分","-10分","-5分","0分"};
+      for(int i=0;i<5;i++) setTextIfChanged(lblXAxis[i],xLbl[i]);
+      setTextIfChanged(legLblSp,"设定温度");
+      if(legSwSpDash&&legSwSp){ legSwSpDash=false;
+        lv_obj_set_style_bg_opa(legSwSp,LV_OPA_COVER,0); lv_obj_invalidate(legSwSp); }
+    }
+    int32_t pvVals[120];
+    for(int i=0;i<120;i++) pvVals[i]=LV_CHART_POINT_NONE;
+    if(pm&&pvLive){
+      // Map history samples onto the program-time axis by their stored
+      // program stamp (S.progHistory, oldest->newest). The past curve is a
+      // pure function of the stored samples, so it never moves; only newly
+      // pushed samples extend the tail. (The old age-based index
+      // k=(elapsed-tp)/5 re-quantized half of the curve on every refresh
+      // -- SP-change redraws came between sample instants -- so the whole
+      // line jumped each redraw.)
+      int n=0;
+      for(int j=0;j<240;j++){
+        int idx=((int)S.histHead+j)%240; // oldest -> newest
+        float pt=S.progHistory[idx];
+        if(pt<0.0f) continue;
+        float v=S.history[idx];
+        if(isnan(v)) continue;
+        chartSampT[n]=pt; chartSampV[n]=(int32_t)lroundf(v); n++;
+      }
+      if(n>0){
+        int cur=0;
+        for(int i=0;i<120;i++){
+          float tp=chartProfTotal*(float)i/119.0f;
+          while(cur+1<n && fabsf(chartSampT[cur+1]-tp)<=fabsf(chartSampT[cur]-tp)) cur++;
+          if(fabsf(chartSampT[cur]-tp)>3.0f) continue; // no sample near this point
+          pvVals[i]=chartSampV[cur];
+        }
+      }
+    }
     // v17 adaptive range: round steps over 4 intervals (5 tick
     // labels), expands immediately when data leaves the range, but
     // shrinks/recentres at most every 30 s so the axis does not jitter
     // while temperature wobbles around a step boundary.
     float mn=1e9,mx=-1e9;
-    for(int i=0;i<120;i++){ float v=S.history[(S.histHead+i*2)%240];
-      if(!isnan(v)){ mn=min(mn,v); mx=max(mx,v); }
-      float sv=S.spHistory[(S.histHead+i*2)%240];
-      if(!isnan(sv)){ mn=min(mn,sv); mx=max(mx,sv); } }
-    if(mn>mx){ mn=mx=programEffectiveSp(); }
-    mn=min(mn,programEffectiveSp()); mx=max(mx,programEffectiveSp());
+    if(pm){
+      for(int i=0;i<chartProfN;i++){ if(chartProfV[i]<mn) mn=chartProfV[i]; if(chartProfV[i]>mx) mx=chartProfV[i]; }
+      for(int i=0;i<120;i++) if(pvVals[i]!=LV_CHART_POINT_NONE){ float v=(float)pvVals[i];
+        if(v<mn) mn=v; if(v>mx) mx=v; }
+    } else {
+      for(int i=0;i<120;i++){ float v=S.history[(S.histHead+i*2)%240];
+        if(!isnan(v)){ mn=min(mn,v); mx=max(mx,v); }
+        float sv=S.spHistory[(S.histHead+i*2)%240];
+        if(!isnan(sv)){ mn=min(mn,sv); mx=max(mx,sv); } }
+      if(mn>mx){ mn=mx=programEffectiveSp(); }
+      mn=min(mn,programEffectiveSp()); mx=max(mx,programEffectiveSp());
+    }
+    if(mn>mx){ float v=programEffectiveSp(); mn=v-2; mx=v+2; }
     float margin=max(2.0f,(mx-mn)*0.05f); mn-=margin; mx+=margin;
     // step: whole degrees when zoomed in, multiples of 5 when wide;
     // axis anchored to a multiple of 5 so labels stay round numbers
@@ -2373,21 +2675,32 @@ void uiTick(){
     for(;;){ tMn=step>=20?floorf(mn/10)*10:step>=10?floorf(mn/5)*5:floorf(mn/step)*step; tMx=tMn+4*step;
       if(tMx>=mx) break; step+=step>=10?5:1; }
     static float curMn=0,curMx=120; static uint32_t lastRangeTick=0;
-    static bool rangeInit=false;
-    bool outside=!rangeInit||mn<curMn||mx>curMx;
+    static bool rangeInit=false; static uint32_t lastViewSig=0xFFFFFFFFu;
+    uint32_t viewSig=pm?progChartSig():0xA5u; // program view/edits re-fit the axis immediately
+    bool viewChanged=viewSig!=lastViewSig; lastViewSig=viewSig;
+    bool outside=!rangeInit||viewChanged||mn<curMn||mx>curMx;
     if(outside || ((tMn!=curMn||tMx!=curMx)&&lv_tick_elaps(lastRangeTick)>30000)){
       curMn=tMn; curMx=tMx; rangeInit=true; lastRangeTick=lv_tick_get();
+      gChartMn=(int32_t)curMn; gChartMx=(int32_t)curMx;
       lv_chart_set_range(chart,LV_CHART_AXIS_PRIMARY_Y,(int32_t)curMn,(int32_t)curMx);
       for(int i=0;i<5;i++){ char yb[16];
         snprintf(yb,sizeof yb,"%.0f",curMx-i*step);
         if(lblYAxis[i]) setTextIfChanged(lblYAxis[i],yb); }
     }
-    for(int i=0;i<120;i++){
-      float v=S.history[(S.histHead+i*2)%240];
-      lv_chart_set_value_by_id(chart,serPv,i,isnan(v)?LV_CHART_POINT_NONE:(int32_t)lroundf(v));
-      { float sv=S.spHistory[(S.histHead+i*2)%240];
-        lv_chart_set_value_by_id(chart,serSp,i,isnan(sv)?LV_CHART_POINT_NONE:(int32_t)lroundf(sv)); }
+    if(pm){
+      for(int i=0;i<120;i++){
+        lv_chart_set_value_by_id(chart,serPv,i,pvVals[i]);
+        lv_chart_set_value_by_id(chart,serSp,i,LV_CHART_POINT_NONE);
+      }
+    } else {
+      for(int i=0;i<120;i++){
+        float v=S.history[(S.histHead+i*2)%240];
+        lv_chart_set_value_by_id(chart,serPv,i,isnan(v)?LV_CHART_POINT_NONE:(int32_t)lroundf(v));
+        { float sv=S.spHistory[(S.histHead+i*2)%240];
+          lv_chart_set_value_by_id(chart,serSp,i,isnan(sv)?LV_CHART_POINT_NONE:(int32_t)lroundf(sv)); }
+      }
     }
     lv_chart_refresh(chart);
   }
+  otaUiTick();
 }

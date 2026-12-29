@@ -30,7 +30,7 @@ static void expWrite(){
 // 3=485 IO module (default) 0=I2C expander 1=GPIO IO2/3 2=GPIO IO1
 static void setOutputs(bool ssr, bool relay){
 #if OUTPUT_MODE==3
-  modbusWriteOutputs(ssr, relay); // queued on master bus, sent on change + heartbeat
+  modbusWriteOutputs(ssr, relay && P.alarmCoil); // alarm coil optional (default off: never driven); queued on master bus, sent on change + heartbeat
 #elif OUTPUT_MODE==1
   digitalWrite(board::OUT_HEATER_GPIO, ssr?HIGH:LOW);
   digitalWrite(board::OUT_ALARM_GPIO, relay?HIGH:LOW);
@@ -233,9 +233,16 @@ void controlTick(){
   // v21 SAFETY: pulseMs is latched at cycle start; if output was forced
   // to 0 mid-cycle (over-temp cut, autotune relay off, PID saturated low)
   // the heater must stop NOW, not at pulse/cycle end (up to 60 s late).
-  // r7: output dropped mid-cycle (not just to 0): truncate the latched
-  // pulse now instead of heating to its original end (up to ~60 s late)
-  if(S.output < latchedOut - 1.0f && (now % cycMs) < pulseMs) pulseMs = now % cycMs;
+  // r7: a partial drop shrinks the latched pulse to the new demand (still
+  // stops immediately if the phase already passed the shorter pulse).
+  // v38 fix: truncating at the current phase on ANY >1% dip turned a
+  // saturated PID (100% with 97..100 wobble) into ~1 s pulses per 5 s
+  // cycle, so the SSR duty collapsed and program ramps never tracked.
+  if(S.output < latchedOut - 1.0f){
+    float limMs = cycMs * constrain(S.output, 0, 100) / 100.0f;
+    if(limMs < 0) limMs = 0;
+    if(limMs < (float)pulseMs) pulseMs = (uint32_t)limMs;
+  }
   bool ssr = S.output > 0 && (now % cycMs) < pulseMs;
   setOutputs(ssr, S.alarmAny);
 }

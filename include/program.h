@@ -51,3 +51,5 @@ void  programRequest(int8_t cmd, int8_t recipe = -1); // thread-safe command que
 void  programSetEnabled(bool on); // master switch; turning off stops a running program
 int   programTotalMin(int recipe);       // sum of active segment durations
 float programSegStartTemp(int recipe, int seg); // profile start temp of a segment
+float programStartTemp(); // temperature the program started from (NAN if unknown)
+float programElapsedSec(); // program timeline position: elapsed sec (RUN/PAUSE), total (DONE), 0 (IDLE)

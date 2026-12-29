@@ -17,11 +17,13 @@ struct ProgCheckpoint {
   uint8_t  pad = 0;
   uint32_t segElapsedSec = 0;
   float    segStartTemp = 0;
+  float    startTemp = NAN; // program start temperature (seg 0 origin) for the curve preview
 };
 static ProgCheckpoint ckpt;
 static bool ckptDirty = false;
 static uint32_t ckptSavedAt = 0;
 
+static float progStartTemp = NAN; // temperature the program started from (seg 0 origin)
 static float segStartTemp = 0;   // SP at segment entry (interpolation origin)
 static float segElapsed = 0;     // seconds inside current segment (float for dt)
 static float waitElapsed = 0;    // r7: wait-band hold time, capped
@@ -76,8 +78,11 @@ void programInit() {
   defaultRecipes();
   Preferences p; p.begin("prog", false);
   if (p.getBytesLength("store") == sizeof(PG)) p.getBytes("store", &PG, sizeof(PG));
-  bool haveCkpt = p.getBytesLength("run") == sizeof(ckpt);
-  if (haveCkpt) p.getBytes("run", &ckpt, sizeof(ckpt));
+  size_t ckLen = p.getBytesLength("run");
+  // accept the old 16-byte checkpoint (no startTemp) so a program running
+  // across a firmware update still resumes; startTemp stays NAN then
+  bool haveCkpt = ckLen == sizeof(ckpt) || ckLen == sizeof(ckpt) - sizeof(float);
+  if (haveCkpt) p.getBytes("run", &ckpt, ckLen);
   p.end();
   programValidate();
   S.progState = PROG_IDLE; S.progRecipe = PG.curRecipe; S.progSeg = 0;
@@ -93,6 +98,8 @@ void programInit() {
     segElapsed = (float)min(ckpt.segElapsedSec, durSec);
     segStartTemp = (isnan(ckpt.segStartTemp)||isinf(ckpt.segStartTemp))
         ? P.setpoint : constrain(ckpt.segStartTemp, P.spMin, P.spMax);
+    progStartTemp = (isnan(ckpt.startTemp)||isinf(ckpt.startTemp))
+        ? NAN : ckpt.startTemp;
     S.progState = ckpt.state;
     manualHold = ckpt.pad != 0; // was paused by manual stop: stay stopped
     if (!manualHold) P.runEnable = true;
@@ -135,6 +142,7 @@ void programSetEnabled(bool on) {
 static void checkpointNow() {
   ckpt.state = S.progState; ckpt.recipe = S.progRecipe; ckpt.seg = S.progSeg;
   ckpt.segElapsedSec = (uint32_t)segElapsed; ckpt.segStartTemp = segStartTemp;
+  ckpt.startTemp = progStartTemp;
   ckpt.pad = manualHold ? 1 : 0;
   ckptDirty = true;
 }
@@ -173,8 +181,10 @@ static void startProgram(int recipe, float pv, bool pvValid) {
     Serial.println("program: start refused, recipe has no timed segments");
     return;
   }
+  for (int i = 0; i < 240; i++) S.progHistory[i] = -1.0f; // new run: drop previous run's curve samples
   S.progState = PROG_RUN;
   manualHold = false;
+  progStartTemp = start;
   P.runEnable = true; paramsSaveNow();
   enterSegment(seg, start);
   saveCheckpoint();
@@ -278,4 +288,19 @@ void programTick(float dt, float pv, bool pvValid) {
   if (S.progState == PROG_RUN && millis() - ckptSavedAt > 30000) {
     checkpointNow(); saveCheckpoint();
   } else if (ckptDirty && millis() - ckptSavedAt > 2000) saveCheckpoint();
+}
+float programStartTemp() { return progStartTemp; }
+float programElapsedSec() {
+  if (S.progState == PROG_RUN || S.progState == PROG_PAUSE) {
+    const ProgRecipe& r = PG.recipes[S.progRecipe];
+    uint32_t t = 0;
+    for (int i = 0; i < S.progSeg && i < r.segCount; i++) t += (uint32_t)r.segs[i].durMin * 60;
+    if (S.progSeg < r.segCount) {
+      uint32_t cd = (uint32_t)r.segs[S.progSeg].durMin * 60;
+      t += (uint32_t)min(segElapsed, (float)cd);
+    }
+    return (float)t;
+  }
+  if (S.progState == PROG_DONE) return (float)programTotalMin(S.progRecipe) * 60.0f;
+  return 0.0f;
 }

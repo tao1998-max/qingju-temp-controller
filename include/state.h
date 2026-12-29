@@ -18,7 +18,10 @@ struct State {
   volatile uint32_t uptimeSec = 0;
   float history[240];
   float spHistory[240]; // effective setpoint history (program curve overlay)               // 240 pts, 1/5s = 20 min; NAN = no sample (0C is valid)
-  State(){ for(int i=0;i<240;i++){ history[i]=NAN; spHistory[i]=NAN; } }
+  float progHistory[240]; // program-timeline second at which each sample was taken (>=0 while a
+                          // program runs/is paused, -1 otherwise) -- maps the PV curve onto the
+                          // program curve page by stamp so past samples never move
+  State(){ for(int i=0;i<240;i++){ history[i]=NAN; spHistory[i]=NAN; progHistory[i]=-1.0f; } }
   volatile uint16_t histHead = 0;
   // v34 stop timer: remaining minutes for UI/Modbus, and a set request
   // (UI/Modbus write N minutes -> controlTick arms the countdown; 0 cancels)

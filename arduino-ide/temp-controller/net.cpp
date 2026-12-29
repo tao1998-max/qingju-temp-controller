@@ -330,6 +330,7 @@ static void apiEngGet() {
        ",\"spMin\":" + fnum(P.spMin) + ",\"spMax\":" + fnum(P.spMax) +
        ",\"sensorOffset\":" + fnum(P.sensorOffset, 2) + ",\"filterK\":" + fnum(P.filterK, 2) +
        ",\"overTempCut\":" + String(P.overTempCut ? "true" : "false") +
+       ",\"alarmCoil\":" + String(P.alarmCoil ? "true" : "false") +
        ",\"coolingMode\":" + String(P.coolingMode ? "true" : "false") +
        ",\"outMin\":" + fnum(P.outMin) + ",\"acqScaleDiv\":" + String(P.acqScaleDiv) +
        ",\"slaveId\":" + String(P.slaveId) + ",\"slaveBaud\":" + String(P.slaveBaud) +
@@ -358,6 +359,7 @@ static void apiEngPost() {
   if (jnum(b, "sensorOffset", v)) P.sensorOffset = v;
   if (jnum(b, "filterK", v)) P.filterK = v;
   if (jnum(b, "overTempCut", v)) P.overTempCut = v != 0;
+  if (jnum(b, "alarmCoil", v)) P.alarmCoil = v != 0;
   if (jnum(b, "coolingMode", v)) P.coolingMode = v != 0;
   if (jnum(b, "outMin", v)) P.outMin = constrain(v, 0.0f, P.outMax);
   if (jnum(b, "acqScaleDiv", v)) P.acqScaleDiv = (int16_t)constrain((int)v, 1, 1000);
@@ -562,23 +564,58 @@ static void apiWifiSave() {
 }
 static bool otaUploadOk = false; // set only by a completed, authed upload
 static bool otaHeadChecked = false, otaHeadOk = false;
+// OTA progress for the device UI (net task writes, uiTick reads)
+volatile uint8_t gOtaState = 0; // 0 idle, 1 uploading, 2 done (rebooting), 3 failed
+volatile uint8_t gOtaPct = 0;   // 0..100
+volatile uint32_t gOtaBytes = 0, gOtaTotal = 0;
+char gOtaName[48] = "";
+char gOtaErr[40] = "";
+static void otaFail(const char* why) {
+  if (gOtaState == 3) return; // keep the first (most specific) reason
+  strncpy(gOtaErr, why, sizeof(gOtaErr) - 1); gOtaErr[sizeof(gOtaErr) - 1] = 0;
+  gOtaState = 3;
+}
+static bool otaIsMultipart() {
+  // Content-Type is requested via collectHeaders(); "" when not sent.
+  return server.header("Content-Type").startsWith("multipart/");
+}
 static void apiOtaDone() {
   if (!authed()) return needAuth();
+  if (!otaIsMultipart()) // plain POST without a multipart body: nothing was uploaded
+    return server.send(400, "application/json", "{\"ok\":false,\"err\":\"multipart\"}");
   bool ok = otaUploadOk && !Update.hasError();
   otaUploadOk = false; // an empty POST must not reboot the device
+  if (ok) { gOtaPct = 100; gOtaTotal = gOtaBytes; gOtaState = 2; } // panel: "done, rebooting"
+  else if (gOtaState != 3) otaFail("未接到固件数据");
   server.send(ok ? 200 : 500, "application/json",
               ok ? "{\"ok\":true,\"note\":\"rebooting\"}" : "{\"ok\":false}");
   if (ok) otaReboot = true;
 }
 static void apiOtaUpload() {
+  // arduino-esp32 4.x WebServer also calls the upload callback as the
+  // raw-body callback for non-multipart POSTs; _currentUpload is null there,
+  // so server.upload() would dereference null. Ignore anything non-multipart.
+  if (!otaIsMultipart()) return;
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
     otaUploadOk = false; otaHeadChecked = false; otaHeadOk = false;
-    if (!authed()) return;
-    Serial.printf("net: OTA start %s\n", up.filename.c_str());
-    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
+    gOtaState = 0; gOtaPct = 0; gOtaBytes = 0; gOtaTotal = 0; gOtaErr[0] = 0;
+    { const char* fn = up.filename.c_str(); size_t k = 0;
+      for (; fn[k] && k + 1 < sizeof(gOtaName); k++) gOtaName[k] = (fn[k] >= 32 && fn[k] < 127) ? fn[k] : '_';
+      gOtaName[k] = 0; }
+    gOtaState = 1; // panel shows the progress dialog even if auth/begin fails below
+    if (!authed()) { otaFail("未登录"); return; }
+    int cl = server.clientContentLength();
+    if (cl > 512) gOtaTotal = (uint32_t)cl; // includes the ~200 B multipart envelope; pct clamped to 100
+    Serial.printf("net: OTA start %s (%d bytes)\n", up.filename.c_str(), cl);
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) { Update.printError(Serial); otaFail("Flash 写入错误"); }
   } else if (up.status == UPLOAD_FILE_WRITE) {
-    if (!authed()) { if (Update.isRunning()) Update.abort(); return; }
+    if (!authed()) { if (Update.isRunning()) Update.abort(); otaFail("未登录"); return; }
+    gOtaBytes = (uint32_t)up.totalSize + (uint32_t)up.currentSize;
+    if (gOtaTotal > 0) {
+      uint32_t pct = (uint32_t)((uint64_t)gOtaBytes * 100u / gOtaTotal);
+      gOtaPct = (uint8_t)(pct > 100 ? 100 : pct);
+    }
     if (!otaHeadChecked && up.currentSize >= 0x24) {
       // ESP app image carries esp_app_desc magic 0xABCD5432 at 0x20;
       // a factory image starts with the bootloader and has none there.
@@ -587,24 +624,30 @@ static void apiOtaUpload() {
       uint32_t magic; memcpy(&magic, up.buf + 0x20, 4);
       otaHeadOk = (up.buf[0] == 0xE9 && magic == 0xABCD5432);
       if (!otaHeadOk) { if (Update.isRunning()) Update.abort();
-        Serial.println("net: OTA rejected, not an app image (factory?)"); return; }
+        Serial.println("net: OTA rejected, not an app image (factory?)");
+        otaFail("不是 app 固件"); return; }
     }
     if (up.totalSize > 0x600000) { // > app partition
       if (Update.isRunning()) Update.abort();
       Serial.println("net: OTA rejected, file larger than app partition");
-      return;
+      otaFail("文件超过上限"); return;
     }
-    if (Update.isRunning() && Update.write(up.buf, up.currentSize) != up.currentSize)
-      Update.printError(Serial);
+    if (Update.isRunning() && Update.write(up.buf, up.currentSize) != up.currentSize) {
+      Update.printError(Serial); Update.abort(); otaFail("写入 Flash 错误");
+    }
   } else if (up.status == UPLOAD_FILE_END) {
-    if (!authed()) { if (Update.isRunning()) Update.abort(); return; }
+    if (!authed()) { if (Update.isRunning()) Update.abort(); otaFail("未登录"); return; }
+    gOtaBytes = (uint32_t)up.totalSize;
     if (Update.isRunning() && Update.end(true)) {
       otaUploadOk = up.totalSize > 0 && otaHeadOk;
+      if (otaUploadOk) { gOtaPct = 100; gOtaTotal = gOtaBytes; }
+      else otaFail("固件校验错误");
       Serial.printf("net: OTA done %u bytes\n", (unsigned)up.totalSize);
-    } else Update.printError(Serial);
+    } else { Update.printError(Serial); otaFail("固件校验错误"); }
   } else if (up.status == UPLOAD_FILE_ABORTED) {
     Update.abort();
     Serial.println("net: OTA aborted");
+    otaFail("传输中断");
   }
 }
 
@@ -851,14 +894,17 @@ const EDEF=['PID 控制',
  ['cycleSec','控制周期','秒','number',1,2,60],['outMax','输出上限','%','range',1,0,100],
  ['outMin','输出下限','%','range',1,0,100],['coolingMode','制冷模式','','switch'],
  '保护与校准',['spMin','设定下限','℃','number',1],['spMax','设定上限','℃','number',1],
- ['overTempCut','超温断电','','switch'],['sensorOffset','温度修正','℃','number',0.01],['filterK','滤波系数','0.05~1','number',0.01,0.05,1],
+ ['overTempCut','超温断电','','switch'],['alarmCoil','报警线圈','','switch'],['sensorOffset','温度修正','℃','number',0.01],['filterK','滤波系数','0.05~1','number',0.01,0.05,1],
  '对外通讯（从站）',['slaveId','从站地址','','number',1,1,247],['slaveBaud','从站波特率','','select',BAUD],['slaveParity','从站校验','','select',PAR],
  '采集模块（主站）',['acqId','采集模块地址','','number',1,1,247],['acqBaud','采集波特率','','select',BAUD],['acqParity','采集校验','','select',PAR],
  ['acqFunc','采集功能码','','select',[3,4]],['acqRegAddr','温度寄存器','','number',1,0,65535],
  ['acqFormat','数据格式','','select',FMT],['acqByteOrder','字节序','','select',BO],['acqScaleDiv','缩放除数','','number',1,1,1000],
  ['acqPollMs','轮询周期','ms','number',50,100,5000],['acqTimeoutMs','超时','ms','number',50,50,5000],['acqRetries','重试次数','','number',1,0,5],
- '输出 IO 模块',['ioId','IO模块地址','','number',1,1,247],['ioCoilAddr','加热线圈','','number',1,0,65535],
- ['ioAlarmAddr','报警线圈','','number',1,0,65535],['ioFunc','IO写功能码','','select',[5,6,15]]];
+ '输出 IO 模块',['ioId','IO模块地址','','number',1,1,247],['ioCoilAddr','加热线圈地址','','number',1,0,65535],
+ ['ioAlarmAddr','报警线圈地址','','number',1,0,65535],['ioFunc','IO写功能码','','select',[5,6,15]]];
+// 报警线圈是可选功能（默认关）：开关关时隐藏它的地址行，打开开关才显示
+function engAlarmCoilVis(){const cb=$('e_alarmCoil'),f=$('e_ioAlarmAddr');if(!cb||!f)return;
+ const row=f.closest('.row');if(row)row.style.display=cb.checked?'':'none'}
 function field(def,prefix){if(typeof def=='string')return `<div class="grp">${def}</div>`;const[k,label,unit,type,a,b,c]=def,id=prefix+'_'+k;
  if(type=='switch')return `<div class="row"><span>${label}</span><span class="switch"><input id="${id}" type="checkbox" data-k="${k}"></span></div>`;
  if(type=='select'){const opts=a.map((v,i)=>`<option value="${Array.isArray(PAR)&&a===PAR||a===FMT||a===BO?i:v}">${v}</option>`).join('');
@@ -887,6 +933,7 @@ function tctlInit(el){const hs=el.querySelector('[data-seg=h]'),ms=el.querySelec
    if(inp===hs&&inp.value.length==2)ms.focus()});
   inp.addEventListener('blur',()=>{const[h,m]=tctlSync(el);tctlSet(el,el.dataset.v)})})}
 build($('params'),PDEF,'p','pDirty');build($('sysParams'),SDEF,'s','sDirty');build($('eng'),EDEF,'e','eDirty');
+$('e_alarmCoil').addEventListener('change',engAlarmCoilVis);engAlarmCoilVis(); // must run AFTER build() created the rows
 document.querySelectorAll('.tctl').forEach(tctlInit);
 function fill(def,prefix,obj){def.forEach(d=>{if(typeof d=='string')return;const e=$(prefix+'_'+d[0]);if(!e)return;
  if(d[3]=='time'){tctlSet(e,obj.timer||'00:00');return}
@@ -986,7 +1033,7 @@ async function toggleRun(){if(!authed)return msg('请先登录');
  if(run&&!confirm('确定停止运行？加热输出将关闭。'))return;
  try{await jpost('/api/params',{run:run?0:1});msg(run?'已停止':'已启动');status()}catch(e){}}
 async function loadEng(force){if(!authed)return;if(eLoaded&&!force&&$('eDirty').textContent)return;
- try{fill(EDEF,'e',await jget('/api/eng'));eSnap=collect(EDEF,'e');eLoaded=true;$('eDirty').textContent='';setAuth(true)}catch(e){}}
+ try{fill(EDEF,'e',await jget('/api/eng'));eSnap=collect(EDEF,'e');eLoaded=true;$('eDirty').textContent='';setAuth(true);engAlarmCoilVis()}catch(e){}}
 async function saveEng(){if(!authed)return msg('请先登录');let o;try{o=collect(EDEF,'e')}catch(e){return msg(e.message)}
  if(o.spMin>=o.spMax)return msg('设定下限必须小于上限');
  if(eSnap)Object.keys(o).forEach(k=>{if(String(o[k])===String(eSnap[k]))delete o[k]});
@@ -1035,8 +1082,8 @@ function ota(){if(!authed)return msg('请先登录');const f=$('fw').files[0];if
 )HTML";
 
 static void setupRoutes() {
-  const char* hdrs[] = {"Cookie"};
-  server.collectHeaders(hdrs, 1);
+  const char* hdrs[] = {"Cookie", "Content-Type"};
+  server.collectHeaders(hdrs, 2);
   server.on("/", HTTP_GET, []() {
     server.sendHeader("Cache-Control", "no-store");
     server.send_P(200, "text/html; charset=utf-8", INDEX_HTML);
@@ -1093,7 +1140,7 @@ static void netTask(void*) {
     if (apRequested && !apOn) startAp(); // r17: immediate, not at the 2 s check
     server.handleClient();
     if (apOn) dns.processNextRequest();
-    if (otaReboot || restartReq) { delay(500); ESP.restart(); }
+    if (otaReboot || restartReq) { delay(otaReboot ? 2000 : 500); ESP.restart(); } // OTA: keep the 100% dialog visible ~2 s
     uint32_t now = millis();
     if (now - lastCheck >= 2000) {
       lastCheck = now;

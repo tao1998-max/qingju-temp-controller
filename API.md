@@ -197,6 +197,7 @@ curl -b cookies.txt -X POST http://192.168.1.50/api/params \
 | sensorOffset | number | -10~10 | 温度修正 ℃ |
 | filterK | number | 0.05~1 | 温度滤波系数 |
 | overTempCut | number/bool | 0/1 | 超温断电开关 |
+| alarmCoil | number/bool | 0/1 | 报警线圈开关（可选，默认 0 关闭：不驱动 IO 模块报警线圈） |
 | slaveId | number | 1~247 | 对外 Modbus 从站地址 |
 | slaveBaud | number | 9600/19200/38400/57600/115200 | 对外从站波特率（重启生效） |
 | slaveParity | number | 0 无 / 1 偶 / 2 奇 | 对外从站校验（重启生效） |
@@ -249,8 +250,10 @@ POST /api/wifi  {"ssid":"Home","password":"wifi密码"}  -> {"ok":true}
 
 ```bash
 curl -b cookies.txt -F fw=@temp-controller-app-v1.37.0.bin http://192.168.1.50/api/ota
-# {"ok":true}
+# {"ok":true,"note":"rebooting"}
 ```
+
+非 multipart 的 POST（如 JSON）不会触发上传，返回 400 `{"ok":false,"err":"multipart"}`。
 
 ### 1.13 错误响应
 
@@ -258,7 +261,7 @@ curl -b cookies.txt -F fw=@temp-controller-app-v1.37.0.bin http://192.168.1.50/a
 |---|---|---|
 | 401 | `{"ok":false}` | 未登录或密码错误 |
 | 429 | `{"ok":false,"err":"locked"}` | 登录失败 5 次，锁定 60 秒 |
-| 400 | `{"ok":false,"err":"too short"}` | 新密码少于 4 位 |
+| 400 | `{"ok":false,"err":"length 4..32"}` | 新密码长度不在 4..32 位 |
 
 ---
 

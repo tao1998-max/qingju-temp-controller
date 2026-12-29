@@ -75,6 +75,7 @@ void loop(){
     lastHist=now;
     S.history[S.histHead]=S.sensorOk?S.pv:NAN; // fault = gap, not stale PV
     S.spHistory[S.histHead]=programEffectiveSp();
+    S.progHistory[S.histHead]=programActive()?programElapsedSec():-1.0f; // program-timeline stamp for the curve page
     S.histHead=(S.histHead+1)%240;
   }
   if(now-lastLed>=500){ // RGB status LED: green run / red alarm / blue stop

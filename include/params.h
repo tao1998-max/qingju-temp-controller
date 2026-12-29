@@ -49,6 +49,7 @@ struct Params {
   float    spMax = 200.0f;       // setpoint upper limit degC (range -300..2000)
   bool     timerEnable = false;  // v34 stop-timer mode switch (appended: NVS prefix compat)
   bool     wifiEnable = true;    // r17 WiFi master switch (appended: NVS prefix compat); default ON, OFF = no radio at all for no-wireless sites
+  bool     alarmCoil = false;    // optional alarm output coil on the IO module; default OFF = coil never driven
 };
 extern Params P;
 void paramsLoad();
