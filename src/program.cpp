@@ -181,7 +181,7 @@ static void startProgram(int recipe, float pv, bool pvValid) {
     Serial.println("program: start refused, recipe has no timed segments");
     return;
   }
-  for (int i = 0; i < 240; i++) S.progHistory[i] = -1.0f; // new run: drop previous run's curve samples
+  for (int i = 0; i < State::HIST_N; i++) S.progHistory[i] = -1.0f; // new run: drop previous run's curve samples
   S.progState = PROG_RUN;
   manualHold = false;
   progStartTemp = start;

@@ -16,13 +16,18 @@ struct State {
   volatile uint8_t faultCode = 1; // 0=none 1=acq offline 2=sensor open/range 3=IO module offline
   volatile bool ioFault = false;
   volatile uint32_t uptimeSec = 0;
-  float history[240];
-  float spHistory[240]; // effective setpoint history (program curve overlay)               // 240 pts, 1/5s = 20 min; NAN = no sample (0C is valid)
-  float progHistory[240]; // program-timeline second at which each sample was taken (>=0 while a
-                          // program runs/is paused, -1 otherwise) -- maps the PV curve onto the
-                          // program curve page by stamp so past samples never move
-  State(){ for(int i=0;i<240;i++){ history[i]=NAN; spHistory[i]=NAN; progHistory[i]=-1.0f; } }
+  // History ring: HIST_N samples at 5 s = 2 h (was 240 = 20 min). The curve
+  // page shows a 240-sample (20 min) window and can be finger-dragged back
+  // through the ring; the program-curve view maps up to 2 h of samples by
+  // their program stamp. Buffers live in PSRAM (allocated in stateInit) so
+  // internal RAM stays free.
+  static constexpr int HIST_N = 1440;
+  float *history = nullptr;    // [HIST_N] PV samples, NAN = no sample
+  float *spHistory = nullptr;  // [HIST_N] effective setpoint samples
+  float *progHistory = nullptr;// [HIST_N] program-timeline second at which each sample was
+                               // taken (>=0 while a program runs/is paused, -1 otherwise)
   volatile uint16_t histHead = 0;
+  volatile uint32_t histPushes = 0; // samples pushed since boot (clamps history pan)
   // v34 stop timer: remaining minutes for UI/Modbus, and a set request
   // (UI/Modbus write N minutes -> controlTick arms the countdown; 0 cancels)
   volatile uint16_t timerMinShown = 0;
@@ -39,4 +44,5 @@ struct State {
   volatile bool     progWaiting = false; // wait-band hold
   volatile bool     autoTuneCancelReq = false; // r7: coil1=0 / Web cancel
 };
+void stateInit(); // allocate + clear the history ring buffers (call first in setup)
 extern State S;

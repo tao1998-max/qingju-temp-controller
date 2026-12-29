@@ -66,7 +66,6 @@ static constexpr uint32_t T_FAST=90, T_NORMAL=150, T_SLOW=220; // r12: snappier 
 
 static lv_obj_t *pages[6],*navBtns[5];
 static const int NAV_PAGES[5]={0,1,3,4,5}; // r4: five-page nav; 程序页(2) only via the home entry
-static lv_obj_t* navInd=nullptr; // v34 sliding active-tab indicator
 static lv_obj_t *lblPv,*lblSp,*lblDelta,*barProg,*lblOut,*barOut,*lblHeat,*lblStatus,*faultBanner,*lblFault;
 static lv_obj_t *heatDot=nullptr; // v34 heater-element status dot on the PV card header
 static lv_obj_t *lblHomeTimer=nullptr; // v34 stop-timer remaining on the home header
@@ -85,6 +84,18 @@ static int chartProfN=0;
 static float chartProfTotal=0;
 static float chartSampT[240]; static int32_t chartSampV[240]; // scratch: valid run samples oldest->newest
 static int32_t gChartMn=0,gChartMx=120;
+// finger drag on the normal 20-min chart pans back through the 2 h history
+// ring (chartPan=true: fixed window right edge = ring index chartPanEdge);
+// tap returns to live ("now"). Disabled in the program-curve view.
+static bool chartPan=false;
+static int32_t chartPanEdge=0;
+static void chartUiTick(); // chart refresh block of uiTick (defined below, also called from touch drag)
+// ring index of chart point i (i=0 oldest/left .. 119 newest/right) for the
+// window whose newest sample is 'edge'
+static inline int chartRingIdx(int32_t edge,int i){
+  int idx=(int)(edge-238+i*2+State::HIST_N)%State::HIST_N;
+  return idx<0?idx+State::HIST_N:idx;
+}
 static lv_obj_t *paramSc=nullptr,*commSc=nullptr;
 static lv_obj_t *lblAlarmDetail;
 static lv_obj_t *alarmModal=nullptr,*lblAlarmModalTitle=nullptr,*lblAlarmModalBody=nullptr;
@@ -200,7 +211,6 @@ static lv_obj_t* label(lv_obj_t*parent,const char*t,const lv_font_t*f,lv_color_t
 // invalidated per frame (cheap; no full-page redraw). Used by the alarm modal,
 // engineering-mode confirm and the option picker dialog.
 static void animSlideY(void*var,int32_t v){ lv_obj_set_style_translate_y((lv_obj_t*)var,v,0); }
-static void animSetX(void*var,int32_t v){ lv_obj_set_x((lv_obj_t*)var,v); } // nav indicator slide
 static void animIn(lv_obj_t*box){
   // r16: 150ms slide + full-screen scrim alpha blend per frame made
   // every popup feel slow; 70ms / 8px keeps the motion, halves latency
@@ -277,9 +287,7 @@ static void showPage(int i){
     if(k==i) lv_obj_clear_flag(pages[k],LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(pages[k],LV_OBJ_FLAG_HIDDEN);
   }
-  int navIdx=-1;
   for(int k=0;k<5;k++){
-    if(NAV_PAGES[k]==i) navIdx=k;
     // v34: touch only the buttons whose color changes; their bg/text color
     // has a T_NORMAL ease transition (set in uiInit) so the highlight glides.
     lv_color_t bgW=NAV_PAGES[k]==i?PRIMARY:ROW_PRESSED;
@@ -287,33 +295,6 @@ static void showPage(int i){
     lv_obj_t*nl=lv_obj_get_child(navBtns[k],0);
     lv_color_t txW=NAV_PAGES[k]==i?WHITE:DIM;
     if(!lv_color_eq(lv_obj_get_style_text_color(nl,LV_PART_MAIN),txW)) lv_obj_set_style_text_color(nl,txW,0);
-  }
-  // v34 nav indicator: white pill slides to the selected tab.
-  // r6: derive the target from the selected button's actual geometry.
-  // The old hard-coded 44+92*k was in screen coordinates, but a floating
-  // child's set_x is relative to the nav content box (pad_left=14), so
-  // the pill sat 14px right of centre. get_x/set_x share one coordinate
-  // system, so centring on the button is exact regardless of pads.
-  // r4: hidden on the program page (no nav tab owns it).
-  if(navInd){
-    if(navIdx<0) lv_obj_add_flag(navInd,LV_OBJ_FLAG_HIDDEN);
-    else{
-      lv_obj_clear_flag(navInd,LV_OBJ_FLAG_HIDDEN);
-      lv_obj_update_layout(navBtns[navIdx]);
-      int tx=lv_obj_get_x(navBtns[navIdx])
-            +(lv_obj_get_width(navBtns[navIdx])-lv_obj_get_width(navInd))/2;
-      lv_obj_set_y(navInd,lv_obj_get_y(navBtns[navIdx])
-            +lv_obj_get_height(navBtns[navIdx])-lv_obj_get_height(navInd)-5);
-      lv_anim_del(navInd,animSetX);
-      if(lv_obj_get_x(navInd)!=tx){
-        lv_anim_t a; lv_anim_init(&a);
-        lv_anim_set_var(&a,navInd); lv_anim_set_exec_cb(&a,animSetX);
-        lv_anim_set_values(&a,lv_obj_get_x(navInd),tx);
-        lv_anim_set_duration(&a,T_SLOW);
-        lv_anim_set_path_cb(&a,lv_anim_path_ease_out);
-        lv_anim_start(&a);
-      }
-    }
   }
   // v28: entering params/comm re-applies the scroll mode (params in
   // end-user mode is STATIC -- forced to top, not scrollable) and
@@ -1338,6 +1319,43 @@ static void chartProgOverlayDraw(lv_event_t*e){
   if(np>0){ d.points=buf; d.point_cnt=np; lv_draw_line(layer,&d); }
   layer->_clip_area=clip_ori;
 }
+// finger drag pan / tap-to-now on the temperature chart (normal 20-min view)
+static void chartTouchCb(lv_event_t*e){
+  lv_event_code_t code=lv_event_get_code(e);
+  if(code==LV_EVENT_PRESSED && chartProgOverlay) return; // program-curve view: live only
+  lv_indev_t*ind=lv_indev_active();
+  if(!ind) return;
+  lv_point_t p; lv_indev_get_point(ind,&p);
+  static int32_t pressX=0,startEdge=0; static bool moved=false;
+  int32_t cw=lv_obj_get_content_width(chart); if(cw<4) cw=4;
+  int32_t live=((int32_t)S.histHead-2+State::HIST_N)%State::HIST_N;
+  if(code==LV_EVENT_PRESSED){
+    pressX=p.x; moved=false;
+    startEdge=chartPan?chartPanEdge:live;
+  } else if(code==LV_EVENT_PRESSING){
+    if(chartProgOverlay) return;
+    int32_t dx=p.x-pressX;
+    if(dx>6||dx<-6) moved=true;
+    int32_t dp=(int32_t)((int64_t)dx*119/cw); // chart points dragged (positive = to the right = older)
+    int32_t base=((int32_t)live-startEdge)%State::HIST_N; if(base<0) base+=State::HIST_N;
+    int32_t na=base+dp*2; // samples back from live
+    int32_t maxAge=State::HIST_N-240;
+    int32_t avail=(S.histPushes>=(uint32_t)State::HIST_N?State::HIST_N:(int32_t)S.histPushes)-240;
+    if(avail<0) avail=0;
+    if(avail<maxAge) maxAge=avail;
+    if(na<0) na=0; if(na>maxAge) na=maxAge;
+    bool wantPan=na>0;
+    int32_t ne=(live-na+State::HIST_N)%State::HIST_N;
+    if(wantPan!=chartPan || (wantPan && ne!=chartPanEdge)){
+      chartPan=wantPan; chartPanEdge=ne;
+      chartForce=true; if(curPage==1) chartUiTick(); // immediate feedback while dragging
+    }
+  } else if(code==LV_EVENT_RELEASED || code==LV_EVENT_PRESS_LOST){
+    if(!moved && chartPan && !chartProgOverlay){ // tap: back to live now
+      chartPan=false; chartForce=true; if(curPage==1) chartUiTick();
+    }
+  }
+}
 static void buildChart(lv_obj_t*pg){
   // v17: axes with tick labels + units. LVGL 9 chart has no axis-tick
   // API, so labels are plain flex rows/columns aligned to the grid:
@@ -1406,6 +1424,8 @@ static void buildChart(lv_obj_t*pg){
   serPv=lv_chart_add_series(chart,PRIMARY,LV_CHART_AXIS_PRIMARY_Y);
   serSp=lv_chart_add_series(chart,ORANGE,LV_CHART_AXIS_PRIMARY_Y);
   lv_obj_add_event_cb(chart,chartProgOverlayDraw,LV_EVENT_DRAW_MAIN_END,nullptr); // dashed program profile on top
+  lv_obj_add_flag(chart,LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(chart,chartTouchCb,LV_EVENT_ALL,nullptr); // finger drag pans history, tap returns to now
   // X tick labels under the plot (spacer = Y column + gap)
   lv_obj_t*xrow=lv_obj_create(pg);
   lv_obj_set_width(xrow,lv_pct(100)); lv_obj_set_height(xrow,20);
@@ -2189,16 +2209,6 @@ void uiInit(){
       showPage((int)(intptr_t)lv_event_get_user_data(e));
     },LV_EVENT_CLICKED,(void*)(intptr_t)NAV_PAGES[i]);
   }
-  // v34 active-tab indicator: small white pill inside the selected nav button
-  navInd=lv_obj_create(nav);
-  lv_obj_set_size(navInd,24,4);
-  lv_obj_set_style_bg_color(navInd,WHITE,0); lv_obj_set_style_bg_opa(navInd,LV_OPA_COVER,0);
-  lv_obj_set_style_radius(navInd,2,0); lv_obj_set_style_border_width(navInd,0,0);
-  lv_obj_set_style_pad_all(navInd,0,0); lv_obj_set_style_shadow_width(navInd,0,0);
-  lv_obj_clear_flag(navInd,LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_clear_flag(navInd,LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_add_flag(navInd,LV_OBJ_FLAG_FLOATING); // absolute pos, out of the flex layout
-  lv_obj_set_pos(navInd,30,31); // r6: content-box coords, centred on tab 0 (see showPage)
   // ---- centred alarm modal (v13): compact 300x190 neumorphic dialog ----
   alarmModal=lv_obj_create(lv_layer_top());
   lv_obj_set_size(alarmModal,lv_pct(100),lv_pct(100));
@@ -2345,6 +2355,133 @@ static void otaUiTick(){
       setTextIfChanged(lblOtaInfo,b); }
   } else {
     if(pctShown!=254){ pctShown=254; setTextIfChanged(lblOtaInfo,gOtaErr[0]?gOtaErr:"系统错误"); }
+  }
+}
+static void chartUiTick(){
+  // chart data only changes when a new history sample is pushed (1/5 s)
+  // or the setpoint moves -- refreshing at 1 Hz redrew the full chart 4 of
+  // 5 times for nothing (14-27 ms each). Program config/state changes also
+  // force a refresh (program-curve view switch, edits, start/stop/skip).
+  { static uint32_t lastSigP=0xFFFFFFFFu; uint32_t sigP=progChartSig();
+    if(sigP!=lastSigP){ lastSigP=sigP; if(curPage==1) chartForce=true; } }
+  static uint16_t lastHistShown=0xFFFF; static float lastChartSp=1e30f;
+  if(curPage==1 && (chartForce || S.histHead!=lastHistShown || fabsf(programEffectiveSp()-lastChartSp)>0.5f)){
+    chartForce=false; lastHistShown=S.histHead; lastChartSp=programEffectiveSp();
+    int32_t edge=chartPan?chartPanEdge:(((int32_t)S.histHead-2+State::HIST_N)%State::HIST_N); // window right-edge sample
+    // Program-curve view: 程序段开关 on + recipe has timed segments ->
+    // X axis = program time 0..total, dashed orange = programmed SP
+    // profile, blue = PV history mapped onto the program timeline. When
+    // idle it is a preview (start temp = current PV, what a start uses).
+    bool pm=false; int pRi=-1;
+    { float pT[PROG_SEGS+2],pV[PROG_SEGS+2]; int pn=0; float pTot=0;
+      if(PG.enabled) pm=buildProgProfile(pT,pV,pn,pTot,pRi);
+      if(pm){ chartProfN=pn; chartProfTotal=pTot;
+        for(int i=0;i<pn;i++){ chartProfT[i]=pT[i]; chartProfV[i]=pV[i]; } } }
+    chartProgOverlay=pm;
+    if(pm) chartPan=false; // program-curve view is live only (no history pan)
+    bool pvLive=pm&&(programActive()||S.progState==PROG_DONE);
+    if(pm){
+      char tb[32]; snprintf(tb,sizeof tb,"程序曲线 · 配方%d",pRi+1);
+      setTextIfChanged(lblChartTitle,tb);
+      for(int i=0;i<5;i++){ char xb[16]; int sec=(int)(chartProfTotal*(float)i/4.0f+0.5f);
+        if(sec>=3600) snprintf(xb,sizeof xb,"%d:%02d:%02d",sec/3600,(sec/60)%60,sec%60);
+        else snprintf(xb,sizeof xb,"%d:%02d",sec/60,sec%60);
+        setTextIfChanged(lblXAxis[i],xb); }
+      setTextIfChanged(legLblSp,"程序设定");
+      if(!legSwSpDash&&legSwSp){ legSwSpDash=true;
+        lv_obj_set_style_bg_opa(legSwSp,LV_OPA_TRANSP,0); lv_obj_invalidate(legSwSp); }
+    } else {
+      setTextIfChanged(lblChartTitle,"温度曲线（20分钟）");
+      static const char* const xLbl[5]={"-20分","-15分","-10分","-5分","0分"};
+      for(int i=0;i<5;i++) setTextIfChanged(lblXAxis[i],xLbl[i]);
+      setTextIfChanged(legLblSp,"设定温度");
+      if(legSwSpDash&&legSwSp){ legSwSpDash=false;
+        lv_obj_set_style_bg_opa(legSwSp,LV_OPA_COVER,0); lv_obj_invalidate(legSwSp); }
+    }
+    int32_t pvVals[120];
+    for(int i=0;i<120;i++) pvVals[i]=LV_CHART_POINT_NONE;
+    if(pm&&pvLive){
+      // Map history samples onto the program-time axis by their stored
+      // program stamp (S.progHistory, oldest->newest). The past curve is a
+      // pure function of the stored samples, so it never moves; only newly
+      // pushed samples extend the tail. (The old age-based index
+      // k=(elapsed-tp)/5 re-quantized half of the curve on every refresh
+      // -- SP-change redraws came between sample instants -- so the whole
+      // line jumped each redraw.)
+      int n=0;
+      for(int j=0;j<State::HIST_N;j++){
+        int idx=((int)S.histHead+j)%State::HIST_N; // oldest -> newest
+        float pt=S.progHistory[idx];
+        if(pt<0.0f) continue;
+        float v=S.history[idx];
+        if(isnan(v)) continue;
+        chartSampT[n]=pt; chartSampV[n]=(int32_t)lroundf(v); n++;
+      }
+      if(n>0){
+        int cur=0;
+        for(int i=0;i<120;i++){
+          float tp=chartProfTotal*(float)i/119.0f;
+          while(cur+1<n && fabsf(chartSampT[cur+1]-tp)<=fabsf(chartSampT[cur]-tp)) cur++;
+          if(fabsf(chartSampT[cur]-tp)>3.0f) continue; // no sample near this point
+          pvVals[i]=chartSampV[cur];
+        }
+      }
+    }
+    // v17 adaptive range: round steps over 4 intervals (5 tick
+    // labels), expands immediately when data leaves the range, but
+    // shrinks/recentres at most every 30 s so the axis does not jitter
+    // while temperature wobbles around a step boundary.
+    float mn=1e9,mx=-1e9;
+    if(pm){
+      for(int i=0;i<chartProfN;i++){ if(chartProfV[i]<mn) mn=chartProfV[i]; if(chartProfV[i]>mx) mx=chartProfV[i]; }
+      for(int i=0;i<120;i++) if(pvVals[i]!=LV_CHART_POINT_NONE){ float v=(float)pvVals[i];
+        if(v<mn) mn=v; if(v>mx) mx=v; }
+    } else {
+      for(int i=0;i<120;i++){ int idx=chartRingIdx(edge,i); float v=S.history[idx];
+        if(!isnan(v)){ mn=min(mn,v); mx=max(mx,v); }
+        float sv=S.spHistory[idx];
+        if(!isnan(sv)){ mn=min(mn,sv); mx=max(mx,sv); } }
+      if(mn>mx){ mn=mx=programEffectiveSp(); }
+      mn=min(mn,programEffectiveSp()); mx=max(mx,programEffectiveSp());
+    }
+    if(mn>mx){ float v=programEffectiveSp(); mn=v-2; mx=v+2; }
+    float margin=max(2.0f,(mx-mn)*0.05f); mn-=margin; mx+=margin;
+    // step: whole degrees when zoomed in, multiples of 5 when wide;
+    // axis anchored to a multiple of 5 so labels stay round numbers
+    // without the waste of a pure 1/2/5 ladder (60..200 -> 50..210).
+    float raw=(mx-mn)/4;
+    float step=raw<=5?ceilf(raw):ceilf(raw/5)*5;
+    float tMn,tMx;
+    for(;;){ tMn=step>=20?floorf(mn/10)*10:step>=10?floorf(mn/5)*5:floorf(mn/step)*step; tMx=tMn+4*step;
+      if(tMx>=mx) break; step+=step>=10?5:1; }
+    static float curMn=0,curMx=120; static uint32_t lastRangeTick=0;
+    static bool rangeInit=false; static uint32_t lastViewSig=0xFFFFFFFFu;
+    uint32_t viewSig=pm?progChartSig():(0xA5u^(chartPan?((uint32_t)(chartPanEdge+1)*2654435761u):0u)); // view/edits/pan re-fit the axis immediately
+    bool viewChanged=viewSig!=lastViewSig; lastViewSig=viewSig;
+    bool outside=!rangeInit||viewChanged||mn<curMn||mx>curMx;
+    if(outside || ((tMn!=curMn||tMx!=curMx)&&lv_tick_elaps(lastRangeTick)>30000)){
+      curMn=tMn; curMx=tMx; rangeInit=true; lastRangeTick=lv_tick_get();
+      gChartMn=(int32_t)curMn; gChartMx=(int32_t)curMx;
+      lv_chart_set_range(chart,LV_CHART_AXIS_PRIMARY_Y,(int32_t)curMn,(int32_t)curMx);
+      for(int i=0;i<5;i++){ char yb[16];
+        snprintf(yb,sizeof yb,"%.0f",curMx-i*step);
+        if(lblYAxis[i]) setTextIfChanged(lblYAxis[i],yb); }
+    }
+    if(pm){
+      for(int i=0;i<120;i++){
+        lv_chart_set_value_by_id(chart,serPv,i,pvVals[i]);
+        lv_chart_set_value_by_id(chart,serSp,i,LV_CHART_POINT_NONE);
+      }
+    } else {
+      for(int i=0;i<120;i++){
+        int idx=chartRingIdx(edge,i);
+        float v=S.history[idx];
+        lv_chart_set_value_by_id(chart,serPv,i,isnan(v)?LV_CHART_POINT_NONE:(int32_t)lroundf(v));
+        { float sv=S.spHistory[idx];
+          lv_chart_set_value_by_id(chart,serSp,i,isnan(sv)?LV_CHART_POINT_NONE:(int32_t)lroundf(sv)); }
+      }
+    }
+    lv_chart_refresh(chart);
   }
 }
 void uiTick(){
@@ -2577,130 +2714,15 @@ void uiTick(){
     setTextIfChanged(lblAlarmDetail,full);
   }
   if(lblChartNow && curPage==1){ char cb[64];
-    if(isnan(S.pv)) snprintf(cb,sizeof cb,"设定 %.1f ℃",programEffectiveSp());
+    if(chartPan && !chartProgOverlay){ // browsing history: show how far back + tap hint
+      int32_t live=((int32_t)S.histHead-2+State::HIST_N)%State::HIST_N;
+      int sec=(((live-chartPanEdge+State::HIST_N)%State::HIST_N))*5;
+      if(sec>=3600) snprintf(cb,sizeof cb,"前 %d:%02d:%02d · 点触曲线到当前",sec/3600,(sec/60)%60,sec%60);
+      else snprintf(cb,sizeof cb,"前 %d:%02d · 点触曲线到当前",sec/60,sec%60);
+    }
+    else if(isnan(S.pv)) snprintf(cb,sizeof cb,"设定 %.1f ℃",programEffectiveSp());
     else snprintf(cb,sizeof cb,"当前 %.1f ℃ · 设定 %.1f ℃",S.pv,programEffectiveSp());
     setTextIfChanged(lblChartNow,cb); }
-  // chart data only changes when a new history sample is pushed (1/5 s)
-  // or the setpoint moves -- refreshing at 1 Hz redrew the full chart 4 of
-  // 5 times for nothing (14-27 ms each). Program config/state changes also
-  // force a refresh (program-curve view switch, edits, start/stop/skip).
-  { static uint32_t lastSigP=0xFFFFFFFFu; uint32_t sigP=progChartSig();
-    if(sigP!=lastSigP){ lastSigP=sigP; if(curPage==1) chartForce=true; } }
-  static uint16_t lastHistShown=0xFFFF; static float lastChartSp=1e30f;
-  if(curPage==1 && (chartForce || S.histHead!=lastHistShown || fabsf(programEffectiveSp()-lastChartSp)>0.5f)){
-    chartForce=false; lastHistShown=S.histHead; lastChartSp=programEffectiveSp();
-    // Program-curve view: 程序段开关 on + recipe has timed segments ->
-    // X axis = program time 0..total, dashed orange = programmed SP
-    // profile, blue = PV history mapped onto the program timeline. When
-    // idle it is a preview (start temp = current PV, what a start uses).
-    bool pm=false; int pRi=-1;
-    { float pT[PROG_SEGS+2],pV[PROG_SEGS+2]; int pn=0; float pTot=0;
-      if(PG.enabled) pm=buildProgProfile(pT,pV,pn,pTot,pRi);
-      if(pm){ chartProfN=pn; chartProfTotal=pTot;
-        for(int i=0;i<pn;i++){ chartProfT[i]=pT[i]; chartProfV[i]=pV[i]; } } }
-    chartProgOverlay=pm;
-    bool pvLive=pm&&(programActive()||S.progState==PROG_DONE);
-    if(pm){
-      char tb[32]; snprintf(tb,sizeof tb,"程序曲线 · 配方%d",pRi+1);
-      setTextIfChanged(lblChartTitle,tb);
-      for(int i=0;i<5;i++){ char xb[16]; int sec=(int)(chartProfTotal*(float)i/4.0f+0.5f);
-        if(sec>=3600) snprintf(xb,sizeof xb,"%d:%02d:%02d",sec/3600,(sec/60)%60,sec%60);
-        else snprintf(xb,sizeof xb,"%d:%02d",sec/60,sec%60);
-        setTextIfChanged(lblXAxis[i],xb); }
-      setTextIfChanged(legLblSp,"程序设定");
-      if(!legSwSpDash&&legSwSp){ legSwSpDash=true;
-        lv_obj_set_style_bg_opa(legSwSp,LV_OPA_TRANSP,0); lv_obj_invalidate(legSwSp); }
-    } else {
-      setTextIfChanged(lblChartTitle,"温度曲线（20分钟）");
-      static const char* const xLbl[5]={"-20分","-15分","-10分","-5分","0分"};
-      for(int i=0;i<5;i++) setTextIfChanged(lblXAxis[i],xLbl[i]);
-      setTextIfChanged(legLblSp,"设定温度");
-      if(legSwSpDash&&legSwSp){ legSwSpDash=false;
-        lv_obj_set_style_bg_opa(legSwSp,LV_OPA_COVER,0); lv_obj_invalidate(legSwSp); }
-    }
-    int32_t pvVals[120];
-    for(int i=0;i<120;i++) pvVals[i]=LV_CHART_POINT_NONE;
-    if(pm&&pvLive){
-      // Map history samples onto the program-time axis by their stored
-      // program stamp (S.progHistory, oldest->newest). The past curve is a
-      // pure function of the stored samples, so it never moves; only newly
-      // pushed samples extend the tail. (The old age-based index
-      // k=(elapsed-tp)/5 re-quantized half of the curve on every refresh
-      // -- SP-change redraws came between sample instants -- so the whole
-      // line jumped each redraw.)
-      int n=0;
-      for(int j=0;j<240;j++){
-        int idx=((int)S.histHead+j)%240; // oldest -> newest
-        float pt=S.progHistory[idx];
-        if(pt<0.0f) continue;
-        float v=S.history[idx];
-        if(isnan(v)) continue;
-        chartSampT[n]=pt; chartSampV[n]=(int32_t)lroundf(v); n++;
-      }
-      if(n>0){
-        int cur=0;
-        for(int i=0;i<120;i++){
-          float tp=chartProfTotal*(float)i/119.0f;
-          while(cur+1<n && fabsf(chartSampT[cur+1]-tp)<=fabsf(chartSampT[cur]-tp)) cur++;
-          if(fabsf(chartSampT[cur]-tp)>3.0f) continue; // no sample near this point
-          pvVals[i]=chartSampV[cur];
-        }
-      }
-    }
-    // v17 adaptive range: round steps over 4 intervals (5 tick
-    // labels), expands immediately when data leaves the range, but
-    // shrinks/recentres at most every 30 s so the axis does not jitter
-    // while temperature wobbles around a step boundary.
-    float mn=1e9,mx=-1e9;
-    if(pm){
-      for(int i=0;i<chartProfN;i++){ if(chartProfV[i]<mn) mn=chartProfV[i]; if(chartProfV[i]>mx) mx=chartProfV[i]; }
-      for(int i=0;i<120;i++) if(pvVals[i]!=LV_CHART_POINT_NONE){ float v=(float)pvVals[i];
-        if(v<mn) mn=v; if(v>mx) mx=v; }
-    } else {
-      for(int i=0;i<120;i++){ float v=S.history[(S.histHead+i*2)%240];
-        if(!isnan(v)){ mn=min(mn,v); mx=max(mx,v); }
-        float sv=S.spHistory[(S.histHead+i*2)%240];
-        if(!isnan(sv)){ mn=min(mn,sv); mx=max(mx,sv); } }
-      if(mn>mx){ mn=mx=programEffectiveSp(); }
-      mn=min(mn,programEffectiveSp()); mx=max(mx,programEffectiveSp());
-    }
-    if(mn>mx){ float v=programEffectiveSp(); mn=v-2; mx=v+2; }
-    float margin=max(2.0f,(mx-mn)*0.05f); mn-=margin; mx+=margin;
-    // step: whole degrees when zoomed in, multiples of 5 when wide;
-    // axis anchored to a multiple of 5 so labels stay round numbers
-    // without the waste of a pure 1/2/5 ladder (60..200 -> 50..210).
-    float raw=(mx-mn)/4;
-    float step=raw<=5?ceilf(raw):ceilf(raw/5)*5;
-    float tMn,tMx;
-    for(;;){ tMn=step>=20?floorf(mn/10)*10:step>=10?floorf(mn/5)*5:floorf(mn/step)*step; tMx=tMn+4*step;
-      if(tMx>=mx) break; step+=step>=10?5:1; }
-    static float curMn=0,curMx=120; static uint32_t lastRangeTick=0;
-    static bool rangeInit=false; static uint32_t lastViewSig=0xFFFFFFFFu;
-    uint32_t viewSig=pm?progChartSig():0xA5u; // program view/edits re-fit the axis immediately
-    bool viewChanged=viewSig!=lastViewSig; lastViewSig=viewSig;
-    bool outside=!rangeInit||viewChanged||mn<curMn||mx>curMx;
-    if(outside || ((tMn!=curMn||tMx!=curMx)&&lv_tick_elaps(lastRangeTick)>30000)){
-      curMn=tMn; curMx=tMx; rangeInit=true; lastRangeTick=lv_tick_get();
-      gChartMn=(int32_t)curMn; gChartMx=(int32_t)curMx;
-      lv_chart_set_range(chart,LV_CHART_AXIS_PRIMARY_Y,(int32_t)curMn,(int32_t)curMx);
-      for(int i=0;i<5;i++){ char yb[16];
-        snprintf(yb,sizeof yb,"%.0f",curMx-i*step);
-        if(lblYAxis[i]) setTextIfChanged(lblYAxis[i],yb); }
-    }
-    if(pm){
-      for(int i=0;i<120;i++){
-        lv_chart_set_value_by_id(chart,serPv,i,pvVals[i]);
-        lv_chart_set_value_by_id(chart,serSp,i,LV_CHART_POINT_NONE);
-      }
-    } else {
-      for(int i=0;i<120;i++){
-        float v=S.history[(S.histHead+i*2)%240];
-        lv_chart_set_value_by_id(chart,serPv,i,isnan(v)?LV_CHART_POINT_NONE:(int32_t)lroundf(v));
-        { float sv=S.spHistory[(S.histHead+i*2)%240];
-          lv_chart_set_value_by_id(chart,serSp,i,isnan(sv)?LV_CHART_POINT_NONE:(int32_t)lroundf(sv)); }
-      }
-    }
-    lv_chart_refresh(chart);
-  }
+  chartUiTick();
   otaUiTick();
 }

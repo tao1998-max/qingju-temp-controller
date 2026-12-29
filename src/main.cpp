@@ -26,6 +26,7 @@ void setup(){
   Serial.setTxTimeoutMs(0);
 #endif
   esp_ota_mark_app_valid_cancel_rollback(); // r7: confirm OTA image once we reach setup
+  stateInit(); // history ring buffers (PSRAM, 2 h) -- before anything reads them
   paramsLoad();
   programInit(); // recipes + power-loss resume checkpoint
   displayInit();
@@ -76,7 +77,8 @@ void loop(){
     S.history[S.histHead]=S.sensorOk?S.pv:NAN; // fault = gap, not stale PV
     S.spHistory[S.histHead]=programEffectiveSp();
     S.progHistory[S.histHead]=programActive()?programElapsedSec():-1.0f; // program-timeline stamp for the curve page
-    S.histHead=(S.histHead+1)%240;
+    S.histHead=(S.histHead+1)%State::HIST_N;
+    S.histPushes++;
   }
   if(now-lastLed>=500){ // RGB status LED: green run / red alarm / blue stop
     lastLed=now;

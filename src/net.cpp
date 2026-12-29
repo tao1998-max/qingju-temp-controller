@@ -255,14 +255,14 @@ static void apiStatus() {
 static void apiHistory() {
   String j = "{\"sp\":" + fnum(programEffectiveSp()) + ",\"pts\":[";
   for (int i = 0; i < 240; i++) {
-    float v = S.history[(S.histHead + i) % 240];
+    float v = S.history[(S.histHead + State::HIST_N - 240 + i) % State::HIST_N]; // last 20 min
     if (i) j += ",";
     j += fnum(v);
   }
   j += "],\"spPts\":[";
   for (int i = 0; i < 240; i++) {
     if (i) j += ",";
-    j += fnum(S.spHistory[(S.histHead + i) % 240]);
+    j += fnum(S.spHistory[(S.histHead + State::HIST_N - 240 + i) % State::HIST_N]);
   }
   j += "]}";
   server.send(200, "application/json", j);
